@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import numpy as np
+from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
