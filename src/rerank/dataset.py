@@ -339,3 +339,30 @@ class PairwiseRankingDataset(Dataset):
         if not self._pairs:
             return 0
         return len(self._pairs[0][0])
+
+    def apply_normalizer(self, normalizer) -> None:
+        """
+        Re-normalize all stored (x_pos, x_neg) pairs in-place.
+
+        MUST be called after fit_normalizer_from_dataset() to ensure
+        training features match inference features (which go through
+        FeatureExtractor.normalizer at runtime).
+
+        Usage:
+            dataset = build_pairwise_dataset(...)
+            normalizer = fit_normalizer_from_dataset(dataset)
+            dataset.apply_normalizer(normalizer)   # ← call this!
+            extractor.normalizer = normalizer
+        """
+        import numpy as np
+        new_pairs = []
+        for x_pos, x_neg in self._pairs:
+            new_pairs.append((
+                normalizer.transform(np.asarray(x_pos, dtype=np.float32)),
+                normalizer.transform(np.asarray(x_neg, dtype=np.float32)),
+            ))
+        self._pairs = new_pairs
+        logger.info(
+            "apply_normalizer: re-normalized %d pairs in-place.", len(self._pairs)
+        )
+
