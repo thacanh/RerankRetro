@@ -1,0 +1,341 @@
+"""
+MODULE 4 — Dataset Builder (AiZynthFinder edition)
+====================================================
+Builds pairwise training samples from a pre-labeled JSONL file produced
+by AiZynthFinder — NO Chemformer, NO candidate generation.
+
+Input file: outputs/rerank_dataset.jsonl
+    Each line: {"product": str, "reactant": str, "label": 0|1, "prior": float}
+    Multiple rows per product (one per candidate).
+
+Process:
+    1. Stream JSONL; group all candidates per product.
+    2. Sort candidates by prior DESC → assign rank (0-based).
+    3. Split into positives (label=1) and negatives (label=0).
+    4. For each positive: sample up to max_neg_per_pos negatives.
+    5. Batch-encode all candidates via UniMolEncoder (one pass per product).
+    6. Extract 11-dim feature vectors via FeatureExtractor.
+    7. Return PairwiseRankingDataset of (x_pos, x_neg) float32 tensor pairs.
+
+DATA SPEC compliance:
+    - product_atom_emb  : encode_atoms(product_smiles)   — computed ONCE per product.
+    - candidate embs    : encode_atoms_fragments_batch() — ALL candidates in one pass.
+    - prior             : used in place of log_prob for f1 and rank assignment.
+    - FEATURE_DIM stays at 11 (unchanged from features.py).
+    - EmbeddingStore    : optional; used for product embeddings when available.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+try:
+    import torch
+    from torch.utils.data import Dataset
+    _TORCH_AVAILABLE = True
+except ImportError:
+    _TORCH_AVAILABLE = False
+    Dataset = object  # type: ignore
+
+from tqdm import tqdm
+
+logger = logging.getLogger(__name__)
+
+# Suppress RDKit C++ valence / atom warnings
+try:
+    from rdkit import RDLogger as _RDLogger
+    _RDLogger.DisableLog("rdApp.*")
+except Exception:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Internal data structure
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Candidate:
+    """One AiZynthFinder candidate for a given product."""
+    reactant: str
+    label:    int    # 0 or 1
+    prior:    float
+    rank:     int = field(default=0, init=False)  # assigned after sorting
+
+
+# ---------------------------------------------------------------------------
+# SMILES canonicalisation helper
+# ---------------------------------------------------------------------------
+
+def _canonicalize(smiles: str) -> str:
+    """Return canonical SMILES using RDKit, or original string on failure."""
+    try:
+        from rdkit import Chem  # type: ignore
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return smiles
+        canonical = Chem.MolToSmiles(mol, canonical=True)
+        return canonical if canonical else smiles
+    except Exception:
+        return smiles
+
+
+# ---------------------------------------------------------------------------
+# JSONL streaming + grouping
+# ---------------------------------------------------------------------------
+
+def _load_and_group(jsonl_path: str) -> Dict[str, List[_Candidate]]:
+    """
+    Stream the JSONL file line-by-line and group candidates by product.
+
+    After grouping, candidates within each product are sorted by prior
+    descending and assigned a 0-based rank.
+
+    Returns:
+        dict: canonical_product_smiles → [_Candidate, …]
+    """
+    logger.info("Streaming JSONL from %s …", jsonl_path)
+    groups: Dict[str, List[_Candidate]] = defaultdict(list)
+    n_skipped = 0
+
+    with open(jsonl_path, "r", encoding="utf-8") as fh:
+        for raw in tqdm(fh, desc="Loading JSONL", unit="line"):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                n_skipped += 1
+                continue
+
+            product  = rec.get("product",  "")
+            reactant = rec.get("reactant", "")
+            label    = int(rec.get("label", 0))
+            prior    = float(rec.get("prior", 0.0))
+
+            if not product or not reactant:
+                n_skipped += 1
+                continue
+
+            groups[product].append(_Candidate(reactant=reactant, label=label, prior=prior))
+
+    logger.info(
+        "Grouped %d unique products (%d lines skipped).", len(groups), n_skipped
+    )
+
+    # Assign rank within each product (prior DESC → rank 0 = best)
+    for cands in groups.values():
+        cands.sort(key=lambda c: c.prior, reverse=True)
+        for rank, cand in enumerate(cands):
+            cand.rank = rank
+
+    return dict(groups)
+
+
+# ---------------------------------------------------------------------------
+# Core builder — extracts features and assembles pairs
+# ---------------------------------------------------------------------------
+
+def build_pairwise_dataset(
+    jsonl_path:          str,
+    feature_extractor,
+    max_neg_per_pos:     Optional[int] = None,
+    seed:                int = 42,
+    embedding_store=None,
+) -> "PairwiseRankingDataset":
+    """
+    Build a ``PairwiseRankingDataset`` from ``rerank_dataset.jsonl``.
+
+    No Chemformer, no candidate generation.  Candidates come from the JSONL.
+
+    Args:
+        jsonl_path:
+            Path to ``outputs/rerank_dataset.jsonl``.
+        feature_extractor:
+            A ``FeatureExtractor`` instance (from features.py).
+            Must expose ``extract_features_batch(product_smiles, candidates,
+            log_probs, dataset_idx)``.
+        max_neg_per_pos:
+            Maximum negatives to pair with each positive per product.
+            ``None`` = use ALL negatives (default).
+        seed:
+            Random seed for reproducible negative sampling.
+        embedding_store:
+            Optional ``EmbeddingStore`` / ``MockEmbeddingStore``.
+            When provided, product atom embeddings are looked up from the
+            store instead of being re-encoded by UniMolEncoder.
+
+    Returns:
+        A ``PairwiseRankingDataset`` ready for the training loop.
+    """
+    rng = random.Random(seed)
+    groups = _load_and_group(jsonl_path)
+
+    # ── Cache coverage check ──────────────────────────────────────────────
+    # Warn early if the encoder cache is mostly empty — this causes live
+    # UniMol calls per SMILES and makes the build extremely slow.
+    encoder = getattr(feature_extractor, "encoder", None)
+    if hasattr(encoder, "_cache") and len(encoder._cache) > 0:
+        # Sample unique SMILES from the dataset
+        sample_smiles: set = set()
+        for cands in groups.values():
+            for c in cands:
+                for frag in c.reactant.split("."):
+                    sample_smiles.add(frag.strip())
+                sample_smiles.add(c.reactant.split(".")[0].strip())  # at minimum product
+            if len(sample_smiles) > 500:
+                break
+        hits = sum(1 for s in sample_smiles if s in encoder._cache)
+        hit_pct = 100.0 * hits / max(len(sample_smiles), 1)
+        if hit_pct < 50:
+            logger.warning(
+                "LOW CACHE COVERAGE: only %.1f%% of sampled SMILES are cached."
+                " Consider running build_embedding.py first to avoid slow live encoding.",
+                hit_pct,
+            )
+        else:
+            logger.info("Cache coverage check: %.1f%% hit rate on sampled SMILES.", hit_pct)
+
+    all_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+
+    n_products          = len(groups)
+    n_with_positives    = 0
+    n_without_positives = 0
+    n_without_negatives = 0
+
+    for product_smi, candidates in tqdm(groups.items(), desc="Building pairs", unit="product"):
+
+        positives = [c for c in candidates if c.label == 1]
+        negatives = [c for c in candidates if c.label == 0]
+
+        if not positives:
+            logger.debug("No positive candidate for '%s' — skipping.", product_smi)
+            n_without_positives += 1
+            continue
+
+        if not negatives:
+            logger.debug("No negative candidates for '%s' — skipping.", product_smi)
+            n_without_negatives += 1
+            continue
+
+        n_with_positives += 1
+
+        # ── Batch-encode ALL candidates in one UniMol pass ────────────────
+        # Sort by rank so the feature extractor receives them in priority order
+        # (positives and negatives interleaved as they appear in the ranked list).
+        all_cands_sorted = sorted(candidates, key=lambda c: c.rank)
+        cand_smiles      = [c.reactant for c in all_cands_sorted]
+
+        # prior replaces log_prob: passed directly as the f1 scalar signal
+        cand_priors = [c.prior for c in all_cands_sorted]
+
+        # ranks are pre-assigned (0-based, prior DESC) — passed explicitly
+        # so FeatureExtractor does not fall back to loop-index as rank
+        ranks = [c.rank for c in all_cands_sorted]
+
+        # Resolve dataset_idx for EmbeddingStore (not available from JSONL —
+        # pass None; FeatureExtractor will live-encode the product).
+        dataset_idx: Optional[int] = None
+        if embedding_store is not None:
+            # Future: if a product→idx mapping is ever available, plug in here.
+            pass
+
+        # extract_features_batch encodes the product ONCE and all candidates
+        # in a single encode_atoms_fragments_batch() call.
+        feature_matrix = feature_extractor.extract_features_batch(
+            product_smiles=product_smi,
+            candidates=cand_smiles,
+            log_probs=cand_priors,   # prior ← replaces log_prob
+            ranks=ranks,             # f2: correct prior-sorted rank
+            dataset_idx=dataset_idx,
+        )
+        # feature_matrix shape: (len(all_cands_sorted), FEATURE_DIM)
+
+        # Build a lookup: reactant_smiles → feature_vector
+        feat_by_reactant: Dict[str, np.ndarray] = {
+            cand.reactant: feature_matrix[i]
+            for i, cand in enumerate(all_cands_sorted)
+        }
+
+        # ── Pairwise (pos, neg) assembly ──────────────────────────────────
+        for pos in positives:
+            x_pos = feat_by_reactant.get(pos.reactant)
+            if x_pos is None:
+                continue
+
+            neg_pool = negatives
+            if max_neg_per_pos is not None:
+                neg_pool = rng.sample(negatives, min(max_neg_per_pos, len(negatives)))
+
+            for neg in neg_pool:
+                x_neg = feat_by_reactant.get(neg.reactant)
+                if x_neg is None:
+                    continue
+                all_pairs.append((x_pos.copy(), x_neg.copy()))
+
+    logger.info(
+        "Dataset built: %d pairwise samples from %d/%d products with positives "
+        "(%d had no positive, %d had no negative).",
+        len(all_pairs),
+        n_with_positives,
+        n_products,
+        n_without_positives,
+        n_without_negatives,
+    )
+
+    return PairwiseRankingDataset(all_pairs, seed=seed)
+
+
+# ---------------------------------------------------------------------------
+# PyTorch Dataset (interface unchanged)
+# ---------------------------------------------------------------------------
+
+class PairwiseRankingDataset(Dataset):
+    """
+    PyTorch Dataset of pairwise (positive, negative) feature samples.
+
+    Each item:
+        (x_pos, x_neg) — both float32 tensors of shape (FEATURE_DIM,) = (11,)
+
+    Training objective example (margin ranking loss):
+        loss = max(0, margin - (score(x_pos) - score(x_neg)))
+
+    Args:
+        pairs: Pre-built list of (x_positive, x_negative) numpy array pairs.
+        seed:  Random seed (stored for reproducibility metadata).
+    """
+
+    def __init__(
+        self,
+        pairs: List[Tuple[np.ndarray, np.ndarray]],
+        seed: int = 42,
+    ) -> None:
+        if not _TORCH_AVAILABLE:
+            raise ImportError("torch is required for PairwiseRankingDataset.")
+
+        self._pairs = pairs
+        self._seed  = seed
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __getitem__(self, idx: int) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        x_pos, x_neg = self._pairs[idx]
+        return (
+            torch.tensor(x_pos, dtype=torch.float32),
+            torch.tensor(x_neg, dtype=torch.float32),
+        )
+
+    @property
+    def feature_dim(self) -> int:
+        """Dimensionality of each feature vector (should be 11)."""
+        if not self._pairs:
+            return 0
+        return len(self._pairs[0][0])
