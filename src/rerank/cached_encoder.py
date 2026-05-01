@@ -14,6 +14,7 @@ import pickle
 import numpy as np
 from typing import Dict, List, Optional
 from rdkit import Chem
+from tqdm import tqdm
 
 EMBED_DIM = 512
 
@@ -85,7 +86,7 @@ class CachedUniMolEncoder:
         n_total = len(frags)
         hits = 0
         missing = []
-        for f in frags:
+        for f in tqdm(frags, desc="Coverage check", unit="frag", leave=False):
             c = canon(f)
             if c is not None and c in self._cache and self._cache[c] is not None:
                 hits += 1
@@ -108,6 +109,7 @@ class CachedUniMolEncoder:
             "n_total": n_total,
             "n_missing": len(missing),
         }
+
 
     # =========================
     # CORE ENCODING (fragment-level)
