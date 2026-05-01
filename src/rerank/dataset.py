@@ -354,9 +354,8 @@ class PairwiseRankingDataset(Dataset):
             dataset.apply_normalizer(normalizer)   # ← call this!
             extractor.normalizer = normalizer
         """
-        import numpy as np
         new_pairs = []
-        for x_pos, x_neg in self._pairs:
+        for x_pos, x_neg in tqdm(self._pairs, desc="Normalizing pairs", unit="pair", leave=False):
             new_pairs.append((
                 normalizer.transform(np.asarray(x_pos, dtype=np.float32)),
                 normalizer.transform(np.asarray(x_neg, dtype=np.float32)),
@@ -365,4 +364,138 @@ class PairwiseRankingDataset(Dataset):
         logger.info(
             "apply_normalizer: re-normalized %d pairs in-place.", len(self._pairs)
         )
+
+
+# ---------------------------------------------------------------------------
+# High-level helper: load 1 file → auto-split train / eval by product
+# ---------------------------------------------------------------------------
+
+def build_train_eval_datasets(
+    jsonl_path:      str,
+    feature_extractor,
+    train_ratio:     float = 0.8,
+    max_neg_per_pos: Optional[int] = None,
+    seed:            int = 42,
+) -> Tuple[
+    "PairwiseRankingDataset",
+    List[Tuple[str, List[dict]]],
+    List[str],
+]:
+    """
+    Load 1 JSONL → split at **product level** → build train dataset + eval groups.
+
+    Split tại product level (không phải pair level) để tránh leakage:
+    - Mỗi product chỉ xuất hiện trong train HOẶC eval, không bao giờ cả hai.
+
+    Args:
+        jsonl_path:        Đường dẫn tới file JSONL duy nhất.
+        feature_extractor: FeatureExtractor instance (mode='2d' or '3d').
+        train_ratio:       Tỉ lệ products dùng cho training (default 0.8).
+        max_neg_per_pos:   Số negatives tối đa mỗi positive khi train.
+        seed:              Random seed cho reproducibility.
+
+    Returns:
+        train_dataset:               PairwiseRankingDataset (train only).
+        eval_products_with_cands:    List of (product_smiles, candidates) cho eval.
+        eval_ground_truths:          List of ground truth reactant strings.
+
+    Usage:
+        train_ds, eval_pwc, eval_gt = build_train_eval_datasets(
+            JSONL_PATH, extractor_2d, train_ratio=0.8, seed=42)
+    """
+    rng = random.Random(seed)
+
+    # ── 1. Load and group all products ──────────────────────────────────
+    groups = _load_and_group(jsonl_path)
+    all_products = sorted(groups.keys())  # sorted for reproducibility
+
+    # Only keep products that have at least 1 positive AND 1 negative
+    valid_products = [
+        p for p in all_products
+        if any(c.label == 1 for c in groups[p])
+        and any(c.label == 0 for c in groups[p])
+    ]
+    logger.info(
+        "Total products: %d | valid (has pos+neg): %d | discarded: %d",
+        len(all_products), len(valid_products), len(all_products) - len(valid_products),
+    )
+
+    # ── 2. Split at product level ────────────────────────────────────────
+    rng.shuffle(valid_products)
+    n_train = max(1, int(len(valid_products) * train_ratio))
+    train_products = set(valid_products[:n_train])
+    eval_products  = set(valid_products[n_train:])
+
+    logger.info(
+        "Split: %d train products | %d eval products  (ratio=%.0f%%)",
+        len(train_products), len(eval_products), train_ratio * 100,
+    )
+
+    # ── 3. Build training JSONL groups ───────────────────────────────────
+    train_groups = {p: groups[p] for p in train_products}
+
+    # ── 4. Build train PairwiseRankingDataset ────────────────────────────
+    all_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+    rng_pairs = random.Random(seed)
+
+    for product_smi, candidates in tqdm(
+        train_groups.items(), desc="Building train pairs", unit="product"
+    ):
+        positives = [c for c in candidates if c.label == 1]
+        negatives = [c for c in candidates if c.label == 0]
+
+        all_cands_sorted = sorted(candidates, key=lambda c: c.rank)
+        cand_smiles = [c.reactant for c in all_cands_sorted]
+        cand_priors = [c.prior    for c in all_cands_sorted]
+        ranks       = [c.rank     for c in all_cands_sorted]
+
+        feature_matrix = feature_extractor.extract_features_batch(
+            product_smiles=product_smi,
+            candidates=cand_smiles,
+            log_probs=cand_priors,
+            ranks=ranks,
+            dataset_idx=None,
+        )
+
+        feat_by_idx = {cand.reactant: feature_matrix[i] for i, cand in enumerate(all_cands_sorted)}
+
+        for pos in positives:
+            x_pos = feat_by_idx.get(pos.reactant)
+            if x_pos is None:
+                continue
+            neg_pool = negatives
+            if max_neg_per_pos is not None:
+                neg_pool = rng_pairs.sample(negatives, min(max_neg_per_pos, len(negatives)))
+            for neg in neg_pool:
+                x_neg = feat_by_idx.get(neg.reactant)
+                if x_neg is None:
+                    continue
+                all_pairs.append((x_pos.copy(), x_neg.copy()))
+
+    train_dataset = PairwiseRankingDataset(all_pairs, seed=seed)
+    logger.info("Train dataset: %d pairwise samples.", len(train_dataset))
+
+    # ── 5. Build eval groups (format cho TripleComparison) ───────────────
+    eval_products_with_cands: List[Tuple[str, List[dict]]] = []
+    eval_ground_truths: List[str] = []
+
+    for prod in tqdm(sorted(eval_products), desc="Preparing eval", unit="product"):
+        candidates = groups[prod]
+        gt = next((c.reactant for c in candidates if c.label == 1), None)
+        if gt is None:
+            continue
+        cands_for_eval = sorted(
+            [{"smiles": c.reactant, "prior": c.prior} for c in candidates],
+            key=lambda c: c["prior"], reverse=True,
+        )
+        eval_products_with_cands.append((prod, cands_for_eval))
+        eval_ground_truths.append(gt)
+
+    logger.info(
+        "Eval: %d products, %d ground truths.",
+        len(eval_products_with_cands), len(eval_ground_truths),
+    )
+
+    return train_dataset, eval_products_with_cands, eval_ground_truths
+
 

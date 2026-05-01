@@ -165,7 +165,13 @@ class RankerTrainer:
             len(val_loader.dataset) if val_loader else 0,
         )
 
-        for epoch in range(1, self.cfg.n_epochs + 1):
+        ep_bar = tqdm(
+            range(1, self.cfg.n_epochs + 1),
+            desc="Training",
+            unit="epoch",
+            dynamic_ncols=True,
+        )
+        for epoch in ep_bar:
             train_loss = self._train_epoch(train_loader, epoch)
             self.train_losses.append(train_loss)
 
@@ -182,14 +188,20 @@ class RankerTrainer:
                 else:
                     self._epochs_no_improve += 1
 
+                star = " ★" if improved else ""
+                ep_bar.set_postfix({
+                    "train": f"{train_loss:.4f}",
+                    "val": f"{val_loss:.4f}",
+                    "best": f"{self.best_val_loss:.4f}",
+                })
                 log_msg = (
                     f"Epoch {epoch:4d} | "
-                    f"train_loss={train_loss:.4f} | "
-                    f"val_loss={val_loss:.4f}"
-                    + (" ★" if improved else "")
+                    f"train={train_loss:.4f} | "
+                    f"val={val_loss:.4f}{star}"
                 )
             else:
-                log_msg = f"Epoch {epoch:4d} | train_loss={train_loss:.4f}"
+                ep_bar.set_postfix({"train": f"{train_loss:.4f}"})
+                log_msg = f"Epoch {epoch:4d} | train={train_loss:.4f}"
 
             logger.info(log_msg)
 
