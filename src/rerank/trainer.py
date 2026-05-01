@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import numpy as np
-from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
@@ -166,13 +165,8 @@ class RankerTrainer:
             len(val_loader.dataset) if val_loader else 0,
         )
 
-        ep_bar = tqdm(
-            range(1, self.cfg.n_epochs + 1),
-            desc="Training",
-            unit="epoch",
-            dynamic_ncols=True,
-        )
-        for epoch in ep_bar:
+        n_epochs = self.cfg.n_epochs
+        for epoch in range(1, n_epochs + 1):
             train_loss = self._train_epoch(train_loader, epoch)
             self.train_losses.append(train_loss)
 
@@ -190,19 +184,20 @@ class RankerTrainer:
                     self._epochs_no_improve += 1
 
                 star = " ★" if improved else ""
-                ep_bar.set_postfix({
-                    "train": f"{train_loss:.4f}",
-                    "val": f"{val_loss:.4f}",
-                    "best": f"{self.best_val_loss:.4f}",
-                })
-                log_msg = (
-                    f"Epoch {epoch:4d} | "
+                line = (
+                    f"\rEpoch {epoch:3d}/{n_epochs} | "
                     f"train={train_loss:.4f} | "
-                    f"val={val_loss:.4f}{star}"
+                    f"val={val_loss:.4f} | "
+                    f"best={self.best_val_loss:.4f}{star}"
                 )
+                # newline only when best improved (to keep log clean)
+                end = "\n" if improved else ""
+                print(line, end=end, flush=True)
+                log_msg = line.strip()
             else:
-                ep_bar.set_postfix({"train": f"{train_loss:.4f}"})
-                log_msg = f"Epoch {epoch:4d} | train={train_loss:.4f}"
+                line = f"\rEpoch {epoch:3d}/{n_epochs} | train={train_loss:.4f}"
+                print(line, end="", flush=True)
+                log_msg = line.strip()
 
             logger.info(log_msg)
 
@@ -210,11 +205,14 @@ class RankerTrainer:
                 self.scheduler.step()
 
             if self._epochs_no_improve >= self.cfg.early_stopping_patience:
+                print()  # newline sau \r
                 logger.info(
                     "Early stopping triggered after %d epochs without improvement.",
                     self._epochs_no_improve,
                 )
                 break
+
+        print()  # newline cuối
 
         if self.cfg.checkpoint_path and os.path.exists(self.cfg.checkpoint_path):
             state = torch.load(self.cfg.checkpoint_path, map_location=self.device)
