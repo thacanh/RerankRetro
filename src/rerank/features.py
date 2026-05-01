@@ -130,10 +130,20 @@ def _heavy_atom_ratio(product_smiles: str, candidate_smiles: str) -> float:
 # ---------------------------------------------------------------------------
 
 def _atom_set_similarity(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
-    """sim = (prod @ react.T).max(axis=1).mean()"""
+    """
+    Soft atom-set similarity: mean of per-atom max cosine similarity.
+
+    sim = mean_i( max_j( cosine(prod_atom_i, react_atom_j) ) )
+
+    Uses cosine (L2-normalized dot product) instead of raw dot product
+    to ensure values are in [-1, 1] regardless of embedding magnitude.
+    """
     if prod_emb.shape[0] == 0 or react_emb.shape[0] == 0:
         return 0.0
-    return float((prod_emb @ react_emb.T).max(axis=1).mean())
+    # L2-normalize each atom embedding
+    p_norm = prod_emb / (np.linalg.norm(prod_emb, axis=1, keepdims=True) + 1e-10)
+    r_norm = react_emb / (np.linalg.norm(react_emb, axis=1, keepdims=True) + 1e-10)
+    return float((p_norm @ r_norm.T).max(axis=1).mean())
 
 
 def _reaction_distance(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
