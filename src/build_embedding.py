@@ -439,14 +439,25 @@ def build_embeddings(
                 if canon:
                     cache[canon] = None
                     failed.append(canon)
+        total_todo = len(todo_xyz) + len(todo_smi)
+        # stdout progress (1 line overwrite) — visible qua Popen pipe
+        print(
+            f"\rEncoding: {n_done}/{total_todo} done | failed: {len(failed)}",
+            end="", flush=True, file=sys.stdout
+        )
         if n_done > 0 and n_done % save_every < batch_size:
             _save(cache, output_path)
             elapsed = time.time() - t_start
             speed   = n_done / elapsed
-            total_todo = len(todo_xyz) + len(todo_smi)
+            eta = (total_todo - n_done) / speed / 60 if speed > 0 else 0
+            # in newline tại checkpoint để không bị overwrite
+            print(
+                f"\nCheckpoint: {n_done}/{total_todo} | {speed:.1f} smi/s | ETA ~{eta:.0f} min",
+                flush=True, file=sys.stdout
+            )
             log.info(
                 "Checkpoint: %d/%d encoded  |  %.1f smi/s  |  ETA ~%.0f min",
-                n_done, total_todo, speed, (total_todo - n_done) / speed / 60,
+                n_done, total_todo, speed, eta,
             )
 
     # Path A: xyz-accelerated ─────────────────────────────────────────
@@ -469,10 +480,17 @@ def build_embeddings(
 
     # ── Final save ────────────────────────────────────────────────────
     _save(cache, output_path)
+    print()  # newline sau \r cuối cùng
 
     elapsed = time.time() - t_start
     speed   = max(n_done, 1) / elapsed
 
+    # Print tổng kết ra stdout để Popen hiển thị
+    print(
+        f"✅ Done: {n_done} encoded | {len(failed)} failed | "
+        f"{elapsed/60:.1f} min | {speed:.1f} smi/s | saved → {output_path}",
+        flush=True, file=sys.stdout
+    )
     log.info("=" * 60)
     log.info("Done.  Encoded: %d  |  Failed: %d  |  Total cache: %d",
              n_done, len(failed), len(cache))
