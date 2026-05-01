@@ -141,15 +141,26 @@ class RankerTrainer:
         Args:
             dataset: A PairwiseRankingDataset instance.
         """
+        # Validate feature dim match (catches 2D model vs 3D dataset mistakes)
+        feat_dim = dataset.feature_dim
+        if feat_dim > 0 and feat_dim != self.model.input_dim:
+            raise ValueError(
+                f"Dataset feature_dim={feat_dim} does not match "
+                f"model.input_dim={self.model.input_dim}. "
+                f"Use RankerMLP.for_2d() for 2D datasets (dim=5) "
+                f"or RankerMLP.for_3d() for 3D datasets (dim=10)."
+            )
+
         # FIX #6: validate embeddings before training
         self._validate_embeddings(dataset)
 
         train_loader, val_loader = self._make_dataloaders(dataset)
         logger.info(
-            "Training RankerMLP for %d epochs | margin=%.2f | "
+            "Training RankerMLP for %d epochs | margin=%.2f | feature_dim=%d | "
             "train=%d pairs, val=%d pairs",
             self.cfg.n_epochs,
             self.cfg.margin,
+            feat_dim,
             len(train_loader.dataset),
             len(val_loader.dataset) if val_loader else 0,
         )

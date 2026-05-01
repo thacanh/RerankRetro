@@ -1,28 +1,33 @@
 """
-MODULE 8 — Inference / Reranking (AiZynthFinder edition)
-==========================================================
-Hỗ trợ 3 chế độ so sánh cho paper chứng minh 3D embedding:
+MODULE 8 — Inference / Reranking (v2 — two-model ablation)
+============================================================
+So sánh đúng theo thiết kế paper:
 
-    1. Baseline      — prior-sorted (AiZynthFinder output)
-    2. Reranker      — MLP với đầy đủ 11 features (gồm 3D: f5,f6,f7,f8,f11)
-    3. RerankerNo3D  — MLP với 11 features nhưng zero hoá 3D features
-                       (f5,f6,f7,f8,f11 = 0) → ablation study
+    1. Baseline    — prior-sorted (AiZynthFinder output, không dùng ML)
+    2. Reranker2D  — MLP trained trên 5 features 2D [f1,f3,f4,f9,f10]
+                     KHOONG dùng UniMol embeddings
+    3. Reranker3D  — MLP trained trên 10 features 3D [f1,f3,f4,f5,f6,f7,f8,f9,f10,f11]
+                     CÓ dùng UniMol embeddings
 
-So sánh No3D vs 3D cho thấy đóng góp thuần tuý của 3D embedding.
+Cách dùng cho paper:
+    # Train 2 model riêng biệt (xem train_colab_v3.ipynb):
+    #   model_2d = train(extractor_2d, feature_mode='2d')
+    #   model_3d = train(extractor_3d, feature_mode='3d')
 
-Public API:
-    # Single product — full 3D
-    reranker = Reranker(feature_extractor, model)
-    ranked, scores = reranker.rerank(product_smiles, candidates)
+    extractor_2d = FeatureExtractor(encoder, feature_mode='2d')
+    extractor_3d = FeatureExtractor(encoder, feature_mode='3d')
 
-    # Ablation — no 3D
-    reranker_no3d = RerankerNo3D(feature_extractor, model_no3d)
-    ranked, scores = reranker_no3d.rerank(product_smiles, candidates)
+    reranker_2d = Reranker2D(extractor_2d, model_2d)
+    reranker_3d = Reranker3D(extractor_3d, model_3d)
 
-    # Triple comparison (dùng cho paper)
-    cmp = TripleComparison(reranker_no3d, reranker_3d)
+    cmp = TripleComparison(reranker_2d, reranker_3d)
     result = cmp.compare(products_with_candidates, ground_truths)
     print(result.summary())
+
+Điều này đảm bảo ảnh hưởng đúng của 3D embedding vì:
+  - model_2d KHOONG bao giờ nhìn thấy 3D features
+  - model_3d được trained với đủ 3D features từ đầu
+  - Δ(3D − 2D) = đóng góp thuần của UniMol 3D embedding
 """
 
 from __future__ import annotations
@@ -34,10 +39,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 logger = logging.getLogger(__name__)
-
-# Indices của 3D features trong vector 11 chiều (0-based)
-# f5=4, f6=5, f7=6, f8=7, f11=10
-_3D_FEATURE_INDICES = [4, 5, 6, 7, 10]
 
 # Type alias
 AiZynCandidate = Dict[str, object]
@@ -185,76 +186,33 @@ class Reranker:
 
 
 # ---------------------------------------------------------------------------
-# Reranker No-3D (Ablation)
+# Reranker2D (2D-only model — không dùng UniMol)
 # ---------------------------------------------------------------------------
 
-class RerankerNo3D(Reranker):
+class Reranker2D(Reranker):
     """
-    Reranker ABLATION: zero hoá tất cả 3D embedding features trước khi
-    đưa vào MLP.
+    Reranker 2D-ONLY: dùng model được train với 5 features 2D.
 
-    Features bị zero hoá (indices 0-based trong vector 11 chiều):
-        f5  (idx=4) — atom_set_similarity
-        f6  (idx=5) — reaction_distance
-        f7  (idx=6) — cosine_mean
-        f8  (idx=7) — cosine_reaction_vec
-        f11 (idx=10) — reaction_vec_norm
+    Features: [prior, morgan_sim, atom_count_penalty, n_frags, heavy_atom_ratio]
 
-    Mục đích: cho phép so sánh công bằng giữa:
-        • RerankerNo3D  — MLP được train trên 6 features 2D
-        • Reranker (3D) — MLP được train trên đủ 11 features
+    Đây là ablation baseline — hoàn toàn không dùng 3D embedding.
+    So sánh Reranker2D vs Reranker3D cho thấy đóng góp của UniMol.
 
-    QUAN TRỌNG: RerankerNo3D phải dùng model được train RIÊNG
-    (train với 3D features bị zero), không dùng chung model với Reranker-3D.
-    Xem phần ghi chú bên dưới.
-
-    Args:
-        feature_extractor: FeatureExtractor instance.
-        model:             RankerMLP được train với 3D features zeroed.
-        name:              Tên để nhận diện (mặc định "Reranker-No3D").
+    QUAN TRỌNG: Phải dùng model được train riêng với feature_extractor(mode='2d').
+    Không dùng chung model với Reranker3D.
     """
 
     def __init__(
         self,
-        feature_extractor,
-        model,
-        name: str = "Reranker-No3D",
-        zeroed_indices: Optional[List[int]] = None,
+        feature_extractor,   # FeatureExtractor(mode='2d')
+        model,               # RankerMLP.for_2d()
+        name: str = "Reranker-2D",
     ) -> None:
         super().__init__(feature_extractor, model, name=name)
-        # Cho phép custom indices để linh hoạt ablation
-        self._zeroed_indices = (
-            zeroed_indices if zeroed_indices is not None else _3D_FEATURE_INDICES
-        )
-        logger.info(
-            "[%s] 3D features zeroed at indices: %s — %s",
-            self.name,
-            self._zeroed_indices,
-            [f"f{i+1}" for i in self._zeroed_indices],
-        )
 
-    def _postprocess_features(self, feature_matrix: np.ndarray) -> np.ndarray:
-        """Zero hoá các 3D feature columns trước khi score."""
-        fm = feature_matrix.copy()
-        for idx in self._zeroed_indices:
-            if idx < fm.shape[1]:
-                fm[:, idx] = 0.0
-        return fm
 
-    @property
-    def zeroed_feature_names(self) -> List[str]:
-        """Tên các features đang bị zero hoá."""
-        names = [
-            "prior_or_log_prob", "rank_in_beam_scaled",
-            "morgan_similarity", "atom_count_penalty",
-            "atom_set_similarity", "reaction_distance",
-            "cosine_mean", "cosine_reaction_vec",
-            "n_fragments", "heavy_atom_ratio", "reaction_vec_norm",
-        ]
-        return [
-            names[i] if i < len(names) else f"f{i+1}"
-            for i in self._zeroed_indices
-        ]
+# Backward-compat alias
+RerankerNo3D = Reranker2D
 
 
 # ---------------------------------------------------------------------------
@@ -310,8 +268,12 @@ class BaselineRanker:
 
 
 # ---------------------------------------------------------------------------
-# Result dataclass cho triple comparison
+# Reranker3D alias (full 3D model)
 # ---------------------------------------------------------------------------
+
+# Reranker class đã hỗ trợ full 3D ngay từ đầu.
+# Đặt alias để tên rõ ràng hơn trong notebook.
+Reranker3D = Reranker
 
 @dataclass
 class EvaluationResult3Way:
@@ -497,12 +459,12 @@ class TripleComparison:
 
     def __init__(
         self,
-        reranker_no3d: RerankerNo3D,
-        reranker_3d: Reranker,
+        reranker_2d: Reranker,    # Reranker2D instance
+        reranker_3d: Reranker,    # Reranker3D (full Reranker) instance
         ks: Optional[List[int]] = None,
     ) -> None:
         self.baseline = BaselineRanker()
-        self.no3d = reranker_no3d
+        self.no3d = reranker_2d    # backward compat name
         self.full3d = reranker_3d
         self.ks = ks or [1, 3, 5, 10]
 

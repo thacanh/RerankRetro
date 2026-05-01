@@ -1,56 +1,76 @@
 """
-MODULE 3 — Feature Extraction (CRITICAL)
-==========================================
-Extracts an 11-dimensional feature vector for each (product, candidate) pair.
+MODULE 3 — Feature Extraction (v2 — clean ablation)
+======================================================
+Tách feature vector thành 2 mode hoàn toàn độc lập:
 
-Feature vector layout:
-    f1  = prior / log_prob         (AiZynth model signal)
-    f2  = rank_in_beam / max_rank  ← FIX #3: scaled to [0,1] to reduce leakage
-    f3  = morgan_fingerprint_similarity   (2D)
-    f4  = atom_count_penalty              (2D)
-    f5  = atom_set_similarity(prod,react) (3D — AGENT.md mandatory)
-    f6  = reaction_distance(prod,react)   (3D — AGENT.md mandatory)
-    f7  = cosine(prod_mean, react_mean)   (3D derived)
-    f8  = cosine(prod_mean, reaction_vec) (3D derived)
-    f9  = number_of_fragments             (structural)
-    f10 = heavy_atom_ratio                (structural)
-    f11 = norm(reaction_vec)              (3D derived)
+  MODE '2d'  (FEATURE_DIM_2D = 5):
+      f1  = prior                         (AiZynth score)
+      f3  = morgan_fingerprint_similarity  (2D Tanimoto)
+      f4  = atom_count_penalty             (2D structural)
+      f9  = number_of_fragments            (structural)
+      f10 = heavy_atom_ratio               (structural)
 
-FIXES:
-  FIX #3 — rank leakage: f2 = rank / max(n_candidates - 1, 1) → [0, 1]
-            Set DISABLE_RANK_FEATURE=True to zero it for ablation.
-  FIX #4 — normalizer: FeatureNormalizer fitted on training data and applied
-            at extract_features_batch() time (batch path only, for efficiency).
-  FIX #6 — embedding assertion: warn when embedding std ≈ 0.
+  MODE '3d'  (FEATURE_DIM_3D = 10):
+      f1  = prior
+      f3  = morgan_fingerprint_similarity
+      f4  = atom_count_penalty
+      f5  = atom_set_similarity  (UniMol 3D)
+      f6  = reaction_distance    (UniMol 3D)
+      f7  = cosine_mean          (UniMol 3D)
+      f8  = cosine_reaction_vec  (UniMol 3D)
+      f9  = number_of_fragments
+      f10 = heavy_atom_ratio
+      f11 = reaction_vec_norm    (UniMol 3D)
+
+f2 (rank) bị loại hoàn toàn — rank tương quan trực tiếp với prior → leakage.
+
+So sánh công bằng 2D vs 3D:
+  - Train model_2d  trên feature_mode='2d'  → không dùng UniMol
+  - Train model_3d  trên feature_mode='3d'  → dùng UniMol embeddings
+  - Δ(3D − 2D) = đóng góp thuần của 3D embedding
 """
 
 from __future__ import annotations
 
 import logging
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-FEATURE_DIM = 11
+# Legacy constant (kept for backward compat) — dùng FEATURE_DIM_2D / FEATURE_DIM_3D
+FEATURE_DIM = 10   # default = full 3D mode
 
-# Set True to zero out f2 for ablation (removes rank leakage entirely)
-DISABLE_RANK_FEATURE = False
+FEATURE_DIM_2D = 5   # [prior, morgan, atom_count, n_frags, heavy_atom_ratio]
+FEATURE_DIM_3D = 10  # 2D features + 5 UniMol 3D features
 
-FEATURE_NAMES = [
-    "prior_or_log_prob",      # f1
-    "rank_in_beam_scaled",    # f2: now in [0,1] — FIX #3
-    "morgan_similarity",      # f3
-    "atom_count_penalty",     # f4
-    "atom_set_similarity",    # f5
-    "reaction_distance",      # f6
-    "cosine_mean",            # f7
-    "cosine_reaction_vec",    # f8
-    "n_fragments",            # f9
-    "heavy_atom_ratio",       # f10
-    "reaction_vec_norm",      # f11
+FEATURE_NAMES_2D = [
+    "prior_or_log_prob",   # f1
+    "morgan_similarity",   # f3
+    "atom_count_penalty",  # f4
+    "n_fragments",         # f9
+    "heavy_atom_ratio",    # f10
 ]
+
+FEATURE_NAMES_3D = [
+    "prior_or_log_prob",   # f1
+    "morgan_similarity",   # f3
+    "atom_count_penalty",  # f4
+    "atom_set_similarity", # f5 (UniMol)
+    "reaction_distance",   # f6 (UniMol)
+    "cosine_mean",         # f7 (UniMol)
+    "cosine_reaction_vec", # f8 (UniMol)
+    "n_fragments",         # f9
+    "heavy_atom_ratio",    # f10
+    "reaction_vec_norm",   # f11 (UniMol)
+]
+
+# Keep old name for backward compat
+FEATURE_NAMES = FEATURE_NAMES_3D
+
+# Deprecated — kept for backward compat only
+DISABLE_RANK_FEATURE = True  # rank feature REMOVED — was causing leakage
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +263,19 @@ class FeatureExtractor:
         encoder,
         embedding_store=None,
         normalizer: Optional[FeatureNormalizer] = None,
+        feature_mode: Literal["2d", "3d"] = "3d",
     ) -> None:
         self.encoder = encoder
         self.store = embedding_store
         self.normalizer = normalizer
+        self._feature_mode = feature_mode
+        if feature_mode not in ("2d", "3d"):
+            raise ValueError(f"feature_mode must be '2d' or '3d', got {feature_mode!r}")
+        logger.info(
+            "FeatureExtractor initialized in mode='%s' (dim=%d)",
+            feature_mode,
+            FEATURE_DIM_2D if feature_mode == "2d" else FEATURE_DIM_3D,
+        )
 
     # ------------------------------------------------------------------
     # Public API — single candidate
@@ -357,32 +386,37 @@ class FeatureExtractor:
         prod_emb: np.ndarray,
         react_emb: np.ndarray,
     ) -> np.ndarray:
-        """Build the 11-dim feature vector given pre-computed embeddings."""
+        """
+        Build feature vector. Mode is controlled by self._feature_mode.
+
+        '2d' → 5 dims  [f1, f3, f4, f9, f10] — NO UniMol
+        '3d' → 10 dims [f1, f3, f4, f5, f6, f7, f8, f9, f10, f11] — WITH UniMol
+
+        f2 (rank) intentionally removed to prevent prior leakage.
+        """
+        fragments = [f.strip() for f in candidate_smiles.split(".") if f.strip()]
+
+        f1  = float(log_prob)
+        f3  = _morgan_similarity(product_smiles, candidate_smiles)
+        f4  = _atom_count_penalty(product_smiles, candidate_smiles)
+        f9  = float(len(fragments))
+        f10 = _heavy_atom_ratio(product_smiles, candidate_smiles)
+
+        if self._feature_mode == "2d":
+            return np.array([f1, f3, f4, f9, f10], dtype=np.float32)
+
+        # --- 3D features (UniMol) ---
         prod_mean = prod_emb.mean(axis=0)
         react_mean = react_emb.mean(axis=0)
         reaction_vec = prod_mean - react_mean
 
-        fragments = [f.strip() for f in candidate_smiles.split(".") if f.strip()]
-
-        f1  = float(log_prob)
-
-        # FIX #3: scale rank to [0, 1] — reduces leakage vs raw integer rank
-        if DISABLE_RANK_FEATURE:
-            f2 = 0.0
-        else:
-            f2 = float(rank) / max(n_candidates - 1, 1)
-
-        f3  = _morgan_similarity(product_smiles, candidate_smiles)
-        f4  = _atom_count_penalty(product_smiles, candidate_smiles)
         f5  = _atom_set_similarity(prod_emb, react_emb)
         f6  = _reaction_distance(prod_emb, react_emb)
         f7  = _cosine(prod_mean, react_mean)
         f8  = _cosine(prod_mean, reaction_vec)
-        f9  = float(len(fragments))
-        f10 = _heavy_atom_ratio(product_smiles, candidate_smiles)
         f11 = float(np.linalg.norm(reaction_vec))
 
-        return np.array([f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11], dtype=np.float32)
+        return np.array([f1, f3, f4, f5, f6, f7, f8, f9, f10, f11], dtype=np.float32)
 
     def _resolve_product_emb(
         self,
