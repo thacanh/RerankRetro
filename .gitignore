@@ -1,1 +1,4 @@
 modelchem/
+outputs/atom_embeddings.pkl
+__pycache__/
+*.pyc

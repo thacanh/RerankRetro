@@ -41,9 +41,9 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
+
 # Collect unique SMILES from JSONL
-# ---------------------------------------------------------------------------
+
 
 def collect_unique_smiles(jsonl_path: str) -> list[str]:
     """
@@ -83,9 +83,9 @@ def collect_unique_smiles(jsonl_path: str) -> list[str]:
     return unique
 
 
-# ---------------------------------------------------------------------------
+
 # Encode and save
-# ---------------------------------------------------------------------------
+
 
 def precompute(
     jsonl_path: str,
@@ -136,9 +136,9 @@ def precompute(
     log.info("Cache saved to %s  (%d entries).", output_path, len(smiles_out))
 
 
-# ---------------------------------------------------------------------------
+
 # CLI
-# ---------------------------------------------------------------------------
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(

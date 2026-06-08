@@ -7,9 +7,9 @@ from aizynthfinder.context.config import Configuration
 from aizynthfinder.chem import TreeMolecule
 
 
-# =========================
+
 # Normalize API output
-# =========================
+
 def normalize_actions(actions, priors):
     if len(actions) > 0 and isinstance(actions[0], list):
         actions = actions[0]
@@ -17,9 +17,9 @@ def normalize_actions(actions, priors):
     return actions, priors
 
 
-# =========================
+
 # Core: safe + correct top-k
-# =========================
+
 def get_topk_reactants(smiles, policy, k=10, max_actions=50):
     try:
         mol = TreeMolecule(parent=None, transform=0, smiles=smiles)
@@ -39,11 +39,11 @@ def get_topk_reactants(smiles, policy, k=10, max_actions=50):
 
     for idx, (action, prior) in enumerate(zip(actions, priors)):
 
-        # 🔥 cap để tránh loop dài vô ích
+        # cap to avoid uselessly long loops
         if idx >= max_actions:
             break
 
-        # 🔥 đủ k thì dừng
+        # stop when we have k candidates
         if len(reactants) >= k:
             break
 
@@ -77,9 +77,9 @@ def get_topk_reactants(smiles, policy, k=10, max_actions=50):
         except Exception:
             continue
 
-    # =========================
-    # Deduplicate (giữ prior cao nhất)
-    # =========================
+
+    # Deduplicate (keep the highest prior)
+
     unique = {}
     for r in reactants:
         smi = r["smiles"]
@@ -89,9 +89,9 @@ def get_topk_reactants(smiles, policy, k=10, max_actions=50):
     return list(unique.values())
 
 
-# =========================
+
 # Main (streaming, no RAM)
-# =========================
+
 def main():
     print("Loading config...")
     config = Configuration.from_file("modelchem/config.yml")
@@ -132,7 +132,7 @@ def main():
                         "candidates": topk
                     }
 
-                    # 🔥 ghi ngay → không tốn RAM
+                    # 🔥 write immediately to avoid consuming RAM
                     f_out.write(json.dumps(record) + "\n")
 
                 except Exception as e:

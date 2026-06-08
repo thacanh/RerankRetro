@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 EMBED_DIM = 512
 
 
-# ---------------------------------------------------------------------------
+
 # Internal helpers
-# ---------------------------------------------------------------------------
+
 
 def _try_import_unimol() -> Optional[type]:
     """
@@ -60,9 +60,9 @@ def _try_import_unimol() -> Optional[type]:
     return None
 
 
-# ---------------------------------------------------------------------------
+
 # Main class
-# ---------------------------------------------------------------------------
+
 
 class UniMolEncoder:
     """
@@ -105,9 +105,9 @@ class UniMolEncoder:
             self._encode_atoms_uncached
         )
 
-    # ------------------------------------------------------------------
+
     # Model initialisation
-    # ------------------------------------------------------------------
+
 
     def _load_model(self) -> None:
         """Instantiate UniMol model on first use."""
@@ -131,9 +131,9 @@ class UniMolEncoder:
                 logger.error("Failed to load UniMol model: %s", exc)
                 self._model = None
 
-    # ------------------------------------------------------------------
+
     # SMILES validation
-    # ------------------------------------------------------------------
+
 
     def _is_valid_smiles(self, smiles: str) -> bool:
         """Return True if RDKit can parse the SMILES."""
@@ -152,9 +152,9 @@ class UniMolEncoder:
         except Exception:
             return 0
 
-    # ------------------------------------------------------------------
+
     # CLS (molecular-level) encoding
-    # ------------------------------------------------------------------
+
 
     def _encode_cls_uncached(self, smiles: str) -> np.ndarray:
         """
@@ -197,9 +197,9 @@ class UniMolEncoder:
             logger.debug("UniMol CLS encoding failed for '%s': %s", smiles, exc)
             return np.zeros(EMBED_DIM, dtype=np.float32)
 
-    # ------------------------------------------------------------------
+
     # Atom-level encoding  ← NEW (DATA SPEC requirement)
-    # ------------------------------------------------------------------
+
 
     def _encode_atoms_uncached(self, smiles: str) -> np.ndarray:
         """
@@ -251,9 +251,9 @@ class UniMolEncoder:
             n_atoms = max(self._count_heavy_atoms(smiles), 1)
             return np.zeros((n_atoms, EMBED_DIM), dtype=np.float32)
 
-    # ------------------------------------------------------------------
+
     # Public API — CLS-level
-    # ------------------------------------------------------------------
+
 
     def encode_smiles(self, smiles_list: List[str]) -> np.ndarray:
         """
@@ -294,9 +294,9 @@ class UniMolEncoder:
         """
         return self.encode_smiles([smiles])[0]
 
-    # ------------------------------------------------------------------
+
     # Public API — Atom-level  ← NEW (DATA SPEC requirement)
-    # ------------------------------------------------------------------
+
 
     def encode_atoms(self, smiles: str) -> np.ndarray:
         """
@@ -408,9 +408,9 @@ class UniMolEncoder:
 
         return results
 
-    # ------------------------------------------------------------------
+
     # Cache management
-    # ------------------------------------------------------------------
+
 
     def cache_info(self) -> Tuple:
         """Return (cls_cache_info, atoms_cache_info) tuple."""

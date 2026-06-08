@@ -59,14 +59,14 @@ class RankerMLP(nn.Module if _TORCH_AVAILABLE else object):
         super().__init__()
 
         if hidden_dims is None:
-            hidden_dims = [64, 32]
+            hidden_dims = [64, 32]  # default MLP; pass [] for a pure linear scorer
 
         self.input_dim = input_dim
         self.hidden_dims = hidden_dims
         self.dropout = dropout
         self.use_batch_norm = use_batch_norm
 
-        # ── Build layers ───────────────────────────────────────────────
+        # Build layers
         layers: List[nn.Module] = []
         in_dim = input_dim
 
@@ -87,20 +87,24 @@ class RankerMLP(nn.Module if _TORCH_AVAILABLE else object):
         # Weight initialisation: Kaiming uniform for ReLU networks
         self._init_weights()
 
-    # ------------------------------------------------------------------
+
     # Weight initialisation
-    # ------------------------------------------------------------------
+
 
     def _init_weights(self) -> None:
-        for module in self.modules():
+        for i, module in enumerate(self.modules()):
             if isinstance(module, nn.Linear):
-                nn.init.kaiming_uniform_(module.weight, nonlinearity="relu")
+                # Use Kaiming for hidden layers (ReLU), Xavier for output layer (no activation)
+                if module.out_features == 1:
+                    nn.init.xavier_uniform_(module.weight)
+                else:
+                    nn.init.kaiming_uniform_(module.weight, nonlinearity="relu")
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
-    # ------------------------------------------------------------------
+
     # Forward pass
-    # ------------------------------------------------------------------
+
 
     def forward(self, x: "torch.Tensor") -> "torch.Tensor":
         """
@@ -130,9 +134,9 @@ class RankerMLP(nn.Module if _TORCH_AVAILABLE else object):
         """
         return self.forward(x).squeeze(-1)
 
-    # ------------------------------------------------------------------
+
     # NumPy interface (inference without gradients)
-    # ------------------------------------------------------------------
+
 
     @torch.no_grad()
     def score_numpy(self, x: np.ndarray) -> np.ndarray:
@@ -150,9 +154,9 @@ class RankerMLP(nn.Module if _TORCH_AVAILABLE else object):
         scores = self.score(x_tensor)
         return scores.cpu().numpy()
 
-    # ------------------------------------------------------------------
+
     # Persistence helpers
-    # ------------------------------------------------------------------
+
 
     def save(self, path: str) -> None:
         """Save model weights to a .pt file."""
@@ -181,9 +185,9 @@ class RankerMLP(nn.Module if _TORCH_AVAILABLE else object):
             f"dropout={self.dropout})"
         )
 
-    # ------------------------------------------------------------------
+
     # Factory methods
-    # ------------------------------------------------------------------
+
 
     @classmethod
     def for_2d(

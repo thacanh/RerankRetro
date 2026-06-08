@@ -34,10 +34,13 @@ except ImportError:
 AiZynCandidate = Dict[str, object]
 
 
-# ---------------------------------------------------------------------------
-# SMILES matching helpers
-# ---------------------------------------------------------------------------
 
+# SMILES matching helpers
+
+
+from functools import lru_cache
+
+@lru_cache(maxsize=None)
 def _canonicalize(smiles: str) -> str:
     try:
         from rdkit import Chem
@@ -50,6 +53,7 @@ def _canonicalize(smiles: str) -> str:
         return smiles
 
 
+@lru_cache(maxsize=None)
 def _sorted_canonical(smiles: str) -> str:
     parts = sorted(_canonicalize(p.strip()) for p in smiles.split(".") if p.strip())
     return ".".join(parts)
@@ -62,9 +66,9 @@ def _is_match(candidate: str, ground_truth: str) -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
+
 # Core metric functions
-# ---------------------------------------------------------------------------
+
 
 def top_k_accuracy(
     ground_truths: List[str],
@@ -133,9 +137,9 @@ def _check_topk_validity(k: int, candidate_lists: List[List[str]]) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
+
 # Result dataclass
-# ---------------------------------------------------------------------------
+
 
 @dataclass
 class EvaluationResult:
@@ -163,9 +167,11 @@ class EvaluationResult:
     def summary(self) -> str:
         lines = [
             "=" * 70,
-            f"Evaluation Summary ({self.n_products} products)",
+            f"Within-Beam Closed-Set Reranking Evaluation Summary ({self.n_products} products)",
+            "Note: This is a closed-set reranking task where the ground truth is",
+            "already present in the candidate beam.",
             "=" * 70,
-            f"{'k':>4}  {'Baseline (AiZyn)':>16}  {'Reranked (MLP)':>14}  {'Δ':>10}",
+            f"{'k':>4}  {'Baseline (AiZyn)':>16}  {'Reranked (MLP)':>14}  {'diff':>10}",
             "-" * 70,
         ]
         for k in self.ks:
@@ -182,15 +188,15 @@ class EvaluationResult:
         lines.append("=" * 70)
         if any(self.baseline_accuracy.get(k, 0) >= 0.99 for k in self.ks):
             lines.append(
-                "⚠️  NOTE: Top-k = 1.0 likely means k ≥ candidate set size → vacuous. "
+                "NOTE: Top-k = 1.0 likely means k >= candidate set size (vacuous). "
                 "Focus on Top-1 and MRR."
             )
         return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
+
 # Main evaluation function
-# ---------------------------------------------------------------------------
+
 
 def evaluate_reranking(
     products_with_candidates: List[Tuple[str, List[AiZynCandidate]]],
@@ -198,6 +204,7 @@ def evaluate_reranking(
     reranker,
     ks: Optional[List[int]] = None,
     output_csv: Optional[str] = None,
+    precomputed_reranked_results=None,
 ) -> EvaluationResult:
     """
     Compare AiZynthFinder baseline (prior-sorted) vs. MLP-reranked accuracy.
@@ -226,7 +233,7 @@ def evaluate_reranking(
 
     logger.info("Evaluating on %d products …", len(products))
 
-    # ── Baseline: prior-sorted order ──────────────────────────────────
+    # Baseline: prior-sorted order
     baseline_cand_lists: List[List[str]] = [
         [str(c["smiles"]) for c in cands]
         for cands in all_candidates
@@ -245,9 +252,13 @@ def evaluate_reranking(
         baseline_mrr,
     )
 
-    # ── Reranking via MLP ─────────────────────────────────────────────
-    logger.info("Running MLP reranker …")
-    reranked_results = reranker.rerank_batch(products_with_candidates)
+    # Reranking via MLP
+    if precomputed_reranked_results is not None:
+        logger.info("Using pre-computed reranked results (no encoder needed) …")
+        reranked_results = precomputed_reranked_results
+    else:
+        logger.info("Running MLP reranker …")
+        reranked_results = reranker.rerank_batch(products_with_candidates)
 
     reranked_cand_lists: List[List[str]] = [
         [str(c["smiles"]) for c in ranked]
@@ -285,9 +296,9 @@ def evaluate_reranking(
     return result
 
 
-# ---------------------------------------------------------------------------
+
 # CSV export helper
-# ---------------------------------------------------------------------------
+
 
 def _save_csv(result: EvaluationResult, path: str) -> None:
     rows = []

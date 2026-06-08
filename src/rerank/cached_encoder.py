@@ -19,6 +19,9 @@ from tqdm import tqdm
 EMBED_DIM = 512
 
 
+from functools import lru_cache
+
+@lru_cache(maxsize=100000)
 def canon(s: str) -> Optional[str]:
     try:
         mol = Chem.MolFromSmiles(s)
@@ -44,30 +47,32 @@ class CachedUniMolEncoder:
         self.log_misses = log_misses
         self.strict = strict
 
+        self.total_fragments = 0
+        self.hit_fragments = 0
+        self.skipped_fragments = 0
+
         self._load_cache(cache_path)
 
-    # =========================
+
     # LOAD CACHE
-    # =========================
+
     def _load_cache(self, path: str) -> None:
         with open(path, "rb") as f:
             raw = pickle.load(f)
 
         for smi, emb in raw.items():
-            c = canon(smi)
-            if c is not None:
-                self._cache[c] = (
-                    None if emb is None else np.asarray(emb, dtype=np.float32)
-                )
+            self._cache[smi] = (
+                None if emb is None else np.asarray(emb, dtype=np.float32)
+            )
 
         print(
             f"[CachedUniMolEncoder] Cache loaded: {self.cache_size} valid "
             f"/ {self.cache_failed} failed / {self.cache_total} total"
         )
 
-    # =========================
+
     # FIX #6 — coverage report
-    # =========================
+
     def coverage_report(self, smiles_list: List[str]) -> Dict[str, float]:
         """
         Check what fraction of SMILES (and their fragments) are in cache.
@@ -97,7 +102,7 @@ class CachedUniMolEncoder:
         if hit_rate < 0.8:
             import logging
             logging.getLogger(__name__).warning(
-                "⚠️  LOW CACHE COVERAGE: %.1f%% (%d/%d fragments hit).\n"
+                "WARNING - LOW CACHE COVERAGE: %.1f%% (%d/%d fragments hit).\n"
                 "   Features f5,f6,f7,f8,f11 will be ZERO for missing entries.\n"
                 "   Run: python src/build_embedding.py --jsonl outputs/rerank_dataset.jsonl",
                 hit_rate * 100, hits, n_total,
@@ -111,9 +116,9 @@ class CachedUniMolEncoder:
         }
 
 
-    # =========================
+
     # CORE ENCODING (fragment-level)
-    # =========================
+
     def encode_atoms(self, smiles: str) -> np.ndarray:
         """
         Encode a single SMILES (possibly multi-fragment) to atom embeddings.
@@ -132,11 +137,14 @@ class CachedUniMolEncoder:
             if c is None:
                 continue
 
+            self.total_fragments += 1
+
             if c not in self._cache:
+                self.skipped_fragments += 1
                 if self.log_misses:
                     import logging
                     logging.getLogger(__name__).warning(
-                        "[CACHE MISS] '%s' (canonical: '%s') — returning zero embedding. "
+                        "[CACHE MISS] '%s' (canonical: '%s') — skipping fragment. "
                         "Re-run build_embedding.py to populate cache.",
                         frag, c,
                     )
@@ -145,21 +153,23 @@ class CachedUniMolEncoder:
                         f"[CACHE MISS] '{c}' — strict mode enabled. "
                         "Run build_embedding.py first."
                     )
-                return np.zeros((1, EMBED_DIM), dtype=np.float32)
+                continue
 
             emb = self._cache[c]
             if emb is None:
+                self.skipped_fragments += 1
                 if self.log_misses:
                     import logging
                     logging.getLogger(__name__).warning(
                         "[FAILED EMBEDDING] '%s' — encoding failed during build. "
-                        "This fragment will produce a zero vector.",
+                        "Skipping fragment.",
                         c,
                     )
                 if self.strict:
                     raise RuntimeError(f"[FAILED EMBEDDING] '{c}'")
-                return np.zeros((1, EMBED_DIM), dtype=np.float32)
+                continue
 
+            self.hit_fragments += 1
             atom_embs.append(emb)
 
         if not atom_embs:
@@ -167,19 +177,30 @@ class CachedUniMolEncoder:
 
         return np.concatenate(atom_embs, axis=0)
 
+    def get_coverage_metrics(self) -> dict:
+        """Return runtime fragment-level cache coverage statistics."""
+        coverage_ratio = self.hit_fragments / max(self.total_fragments, 1)
+        return {
+            "total_fragments": self.total_fragments,
+            "hit_fragments": self.hit_fragments,
+            "skipped_fragments": self.skipped_fragments,
+            "coverage_ratio": coverage_ratio,
+        }
+
+
     # Alias used by FeatureExtractor
     encode_atoms_fragments = encode_atoms
 
-    # =========================
+
     # REQUIRED BY FEATURE EXTRACTOR
-    # =========================
+
     def encode_atoms_fragments_batch(self, smiles_list: List[str]) -> List[np.ndarray]:
         """Batch-encode a list of SMILES. Returns list of (n_atoms, EMBED_DIM) arrays."""
         return [self.encode_atoms(s) for s in smiles_list]
 
-    # =========================
+
     # HIGH LEVEL API
-    # =========================
+
     def encode_smiles(self, smiles_list: List[str]) -> np.ndarray:
         """Encode list of SMILES to molecular-level CLS embeddings (N, EMBED_DIM)."""
         return np.stack(
@@ -191,9 +212,9 @@ class CachedUniMolEncoder:
         """Encode one SMILES to a CLS-level vector (EMBED_DIM,)."""
         return self.encode_smiles([smiles])[0]
 
-    # =========================
+
     # DEBUG / INFO
-    # =========================
+
     @property
     def cache_size(self) -> int:
         """Number of successfully encoded SMILES in cache."""

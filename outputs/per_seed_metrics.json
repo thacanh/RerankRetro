@@ -1,0 +1,26 @@
+{
+  "42": {
+    "top1": 0.2,
+    "top3": 0.6,
+    "top5": 0.9,
+    "top10": 1.0,
+    "mrr": 0.47000000000000003,
+    "baseline_top1": 0.75,
+    "baseline_top3": 0.95,
+    "baseline_top5": 0.95,
+    "baseline_top10": 1.0,
+    "baseline_mrr": 0.83125
+  },
+  "43": {
+    "top1": 0.1,
+    "top3": 0.35,
+    "top5": 0.55,
+    "top10": 1.0,
+    "mrr": 0.32956349206349206,
+    "baseline_top1": 0.75,
+    "baseline_top3": 0.95,
+    "baseline_top5": 0.95,
+    "baseline_top10": 1.0,
+    "baseline_mrr": 0.83125
+  }
+}

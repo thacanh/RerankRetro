@@ -1,0 +1,51 @@
+{
+  "timestamp": "2026-05-28T21:32:06.567305",
+  "git_commit": "0f4677b3870470d01c689819b088de0275fac58c",
+  "args": {
+    "jsonl": "outputs/test_dataset.jsonl",
+    "cache": "outputs/atom_embeddings_mock.pkl",
+    "seeds": "42,43",
+    "split_seed": 123,
+    "feature_mode": "3d+prior",
+    "negative_mining": "mixed",
+    "epochs": 2,
+    "batch_size": 64,
+    "lr": 0.0003,
+    "hidden_dims": "128,64",
+    "dropout": 0.15,
+    "device": "cpu",
+    "output_dir": "outputs",
+    "limit": 20
+  },
+  "aggregated_metrics": {
+    "top1_mean": 0.15000000000000002,
+    "top1_std": 0.05,
+    "top3_mean": 0.475,
+    "top3_std": 0.125,
+    "top5_mean": 0.7250000000000001,
+    "top5_std": 0.175,
+    "top10_mean": 1.0,
+    "top10_std": 0.0,
+    "mrr_mean": 0.39978174603174604,
+    "mrr_std": 0.07021825396825399,
+    "baseline_top1": 0.75,
+    "baseline_top3": 0.95,
+    "baseline_top5": 0.95,
+    "baseline_top10": 1.0,
+    "baseline_mrr": 0.83125
+  },
+  "latency_metrics": {
+    "individual_latencies_ms": [
+      36.23539333154137,
+      37.09399333456531
+    ],
+    "mean_latency_ms": 36.664693333053336,
+    "std_latency_ms": 0.42930000151197234
+  },
+  "encoder_coverage": {
+    "total_fragments": 24014,
+    "hit_fragments": 24014,
+    "skipped_fragments": 0,
+    "coverage_ratio": 1.0
+  }
+}

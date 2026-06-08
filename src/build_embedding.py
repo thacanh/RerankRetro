@@ -60,7 +60,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# ── Aggressively silence ALL noisy third-party loggers ─────────────────────
+# Aggressively silence ALL noisy third-party loggers
 import warnings
 warnings.filterwarnings("ignore")   # suppress Python-level warnings
 
@@ -93,9 +93,9 @@ for _name in _SILENCE:
 EMBED_DIM = 512
 
 
-# ---------------------------------------------------------------------------
+
 # Step 1 — RDKit canonicalization helper
-# ---------------------------------------------------------------------------
+
 
 def _canonicalize(smiles: str) -> Optional[str]:
     try:
@@ -109,9 +109,9 @@ def _canonicalize(smiles: str) -> Optional[str]:
         return None
 
 
-# ---------------------------------------------------------------------------
+
 # Step 2 — Collect unique canonical SMILES from JSONL
-# ---------------------------------------------------------------------------
+
 
 def collect_unique_smiles(jsonl_path: str) -> List[str]:
     """
@@ -155,9 +155,9 @@ def collect_unique_smiles(jsonl_path: str) -> List[str]:
     return unique
 
 
-# ---------------------------------------------------------------------------
+
 # Step 3 — XYZ file loading (optional acceleration path)
-# ---------------------------------------------------------------------------
+
 
 def _parse_xyz(path: str) -> Optional[Tuple[List[str], np.ndarray]]:
     """
@@ -235,9 +235,9 @@ def build_xyz_lookup(
     return lookup
 
 
-# ---------------------------------------------------------------------------
+
 # Step 4 — Parse atomic representations from model output
-# ---------------------------------------------------------------------------
+
 
 def _parse_atomic_reprs(result, batch_len: int) -> Optional[List[np.ndarray]]:
     if isinstance(result, dict):
@@ -265,9 +265,9 @@ def _parse_atomic_reprs(result, batch_len: int) -> Optional[List[np.ndarray]]:
     return embs
 
 
-# ---------------------------------------------------------------------------
+
 # Step 5 — Encoding functions
-# ---------------------------------------------------------------------------
+
 
 def encode_batch_smiles(
     model,
@@ -333,9 +333,9 @@ def encode_batch_xyz(
     return encode_batch_smiles(model, batch_smiles)
 
 
-# ---------------------------------------------------------------------------
+
 # Step 6 — Cache helpers
-# ---------------------------------------------------------------------------
+
 
 def load_cache(output_path: str) -> Dict[str, np.ndarray]:
     if os.path.exists(output_path):
@@ -354,9 +354,9 @@ def _save(cache: Dict[str, np.ndarray], path: str) -> None:
     os.replace(tmp, path)
 
 
-# ---------------------------------------------------------------------------
+
 # Step 7 — Main pipeline
-# ---------------------------------------------------------------------------
+
 
 def build_embeddings(
     jsonl_path:  str,
@@ -373,11 +373,11 @@ def build_embeddings(
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     os.makedirs(os.path.dirname(fail_log)    or ".", exist_ok=True)
 
-    # ── Collect unique SMILES ──────────────────────────────────────────
+    # Collect unique SMILES
     unique_smiles = collect_unique_smiles(jsonl_path)
     total = len(unique_smiles)
 
-    # ── Resume ────────────────────────────────────────────────────────
+    # Resume
     cache: Dict[str, np.ndarray] = load_cache(output_path)
     todo  = [s for s in unique_smiles if s not in cache]
 
@@ -391,7 +391,7 @@ def build_embeddings(
         log.info("All SMILES already encoded. Nothing to do.")
         return
 
-    # ── Optional: load xyz lookup ──────────────────────────────────────
+    # Optional: load xyz lookup
     xyz_lookup: Dict[str, Tuple[List[str], np.ndarray]] = {}
     if xyz_dir and xyz_csv and xyz_valid:
         xyz_lookup = build_xyz_lookup(xyz_dir, xyz_csv, xyz_valid)
@@ -408,7 +408,7 @@ def build_embeddings(
         todo_smi = todo
         log.info("No xyz lookup — encoding all %d via SMILES path.", len(todo_smi))
 
-    # ── Load UniMol model ─────────────────────────────────────────────
+    # Load UniMol model
     from rerank.encoder import UniMolEncoder
     encoder = UniMolEncoder(device=device)
     encoder._load_model()
@@ -420,7 +420,7 @@ def build_embeddings(
 
     log.info("UniMol model ready on device='%s'.", device)
 
-    # ── Encode ────────────────────────────────────────────────────────
+    # Encode
     failed:   List[str] = []
     n_done    = 0
     t_start   = time.time()
@@ -440,7 +440,7 @@ def build_embeddings(
                     cache[canon] = None
                     failed.append(canon)
         total_todo = len(todo_xyz) + len(todo_smi)
-        # stdout progress (1 line overwrite) — visible qua Popen pipe
+        # stdout progress (1 line overwrite) — visible via Popen pipe
         print(
             f"\rEncoding: {n_done}/{total_todo} done | failed: {len(failed)}",
             end="", flush=True, file=sys.stdout
@@ -450,7 +450,7 @@ def build_embeddings(
             elapsed = time.time() - t_start
             speed   = n_done / elapsed
             eta = (total_todo - n_done) / speed / 60 if speed > 0 else 0
-            # in newline tại checkpoint để không bị overwrite
+            # print newline at checkpoint to avoid overwriting the progress bar
             print(
                 f"\nCheckpoint: {n_done}/{total_todo} | {speed:.1f} smi/s | ETA ~{eta:.0f} min",
                 flush=True, file=sys.stdout
@@ -460,7 +460,7 @@ def build_embeddings(
                 n_done, total_todo, speed, eta,
             )
 
-    # Path A: xyz-accelerated ─────────────────────────────────────────
+    # Path A: xyz-accelerated
     if todo_xyz:
         log.info("--- XYZ path: %d SMILES ---", len(todo_xyz))
         batches = [todo_xyz[i: i + batch_size] for i in range(0, len(todo_xyz), batch_size)]
@@ -470,7 +470,7 @@ def build_embeddings(
             res = encode_batch_xyz(model, batch, batch_atoms, batch_coords)
             _process_results(res)
 
-    # Path B: SMILES path ─────────────────────────────────────────────
+    # Path B: SMILES path
     if todo_smi:
         log.info("--- SMILES path: %d SMILES ---", len(todo_smi))
         batches = [todo_smi[i: i + batch_size] for i in range(0, len(todo_smi), batch_size)]
@@ -478,14 +478,14 @@ def build_embeddings(
             res = encode_batch_smiles(model, batch)
             _process_results(res)
 
-    # ── Final save ────────────────────────────────────────────────────
+    # Final save
     _save(cache, output_path)
-    print()  # newline sau \r cuối cùng
+    print()  # newline after the final \r
 
     elapsed = time.time() - t_start
     speed   = max(n_done, 1) / elapsed
 
-    # Print tổng kết ra stdout để Popen hiển thị
+    # Print summary to stdout so it shows in Popen pipe
     print(
         f"✅ Done: {n_done} encoded | {len(failed)} failed | "
         f"{elapsed/60:.1f} min | {speed:.1f} smi/s | saved → {output_path}",
@@ -503,9 +503,9 @@ def build_embeddings(
         log.warning("%d SMILES failed -- see %s", len(failed), fail_log)
 
 
-# ---------------------------------------------------------------------------
+
 # CLI
-# ---------------------------------------------------------------------------
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(

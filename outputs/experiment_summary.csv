@@ -1,0 +1,2 @@
+timestamp,feature_mode,negative_mining,split_seed,seeds,mean_latency_ms,top1_mean,top1_std,top3_mean,top3_std,top5_mean,top5_std,top10_mean,top10_std,mrr_mean,mrr_std,baseline_top1,baseline_top3,baseline_top5,baseline_top10,baseline_mrr
+2026-05-28T21:32:06.567305,3d+prior,mixed,123,"[42, 43]",36.664693333053336,0.15000000000000002,0.05,0.475,0.125,0.7250000000000001,0.175,1.0,0.0,0.39978174603174604,0.07021825396825399,0.75,0.95,0.95,1.0,0.83125

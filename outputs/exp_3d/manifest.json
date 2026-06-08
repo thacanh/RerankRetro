@@ -1,0 +1,50 @@
+{
+  "timestamp": "2026-05-31T14:59:59.303615",
+  "git_commit": "0f4677b3870470d01c689819b088de0275fac58c",
+  "args": {
+    "jsonl": "outputs/rerank_dataset.jsonl",
+    "cache": "outputs/atom_embeddings.pkl",
+    "seeds": "42",
+    "split_seed": 123,
+    "feature_mode": "3d+prior",
+    "negative_mining": "random",
+    "epochs": 50,
+    "batch_size": 256,
+    "lr": 0.0003,
+    "hidden_dims": "32",
+    "dropout": 0.1,
+    "weight_decay": 0.001,
+    "margin": 0.1,
+    "max_neg_per_pos": 5,
+    "device": "cpu",
+    "output_dir": "outputs/exp_3d",
+    "limit": null,
+    "dataset_cache_dir": "outputs/dataset_cache",
+    "no_cache": false
+  },
+  "aggregated_metrics": {
+    "top1_mean": 0.745711017918414,
+    "top1_std": 0.0,
+    "top3_mean": 0.9254034820180455,
+    "top3_std": 0.0,
+    "top5_mean": 0.9689922480620154,
+    "top5_std": 0.0,
+    "top10_mean": 1.0,
+    "top10_std": 0.0,
+    "mrr_mean": 0.8409055425448868,
+    "mrr_std": 0.0,
+    "baseline_top1": 0.7341466514169526,
+    "baseline_top3": 0.9203202439954251,
+    "baseline_top5": 0.9695005718642775,
+    "baseline_top10": 0.9998729190494345,
+    "baseline_mrr": 0.8333483153155284
+  },
+  "latency_metrics": {
+    "individual_latencies_ms": [
+      9.91579700001239
+    ],
+    "mean_latency_ms": 9.91579700001239,
+    "std_latency_ms": 0.0
+  },
+  "encoder_coverage": null
+}

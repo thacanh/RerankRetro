@@ -38,9 +38,9 @@ logger = logging.getLogger(__name__)
 EMBED_DIM = 512
 
 
-# ---------------------------------------------------------------------------
+
 # Data container
-# ---------------------------------------------------------------------------
+
 
 @dataclass
 class SampleEmbedding:
@@ -69,9 +69,9 @@ class SampleEmbedding:
             )
 
 
-# ---------------------------------------------------------------------------
+
 # Embedding Store
-# ---------------------------------------------------------------------------
+
 
 class EmbeddingStore:
     """
@@ -104,9 +104,9 @@ class EmbeddingStore:
 
         self._loaded = False
 
-    # ------------------------------------------------------------------
+
     # Loading
-    # ------------------------------------------------------------------
+
 
     def load(self) -> "EmbeddingStore":
         """
@@ -181,9 +181,9 @@ class EmbeddingStore:
         logger.debug("Loaded %s: %d entries.", filename, len(arr))
         return arr
 
-    # ------------------------------------------------------------------
+
     # Access
-    # ------------------------------------------------------------------
+
 
     def get_embedding(self, dataset_idx: int) -> Optional[SampleEmbedding]:
         """
@@ -253,9 +253,9 @@ class EmbeddingStore:
         return self.n_samples
 
 
-# ---------------------------------------------------------------------------
+
 # Atom-level 3D feature functions (MANDATORY per AGENT.md)
-# ---------------------------------------------------------------------------
+
 
 def atom_set_similarity(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
     """
@@ -305,9 +305,9 @@ def reaction_distance(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
     return float(np.linalg.norm(prod_mean - react_mean))
 
 
-# ---------------------------------------------------------------------------
+
 # Helpers for building a mock store (testing / development)
-# ---------------------------------------------------------------------------
+
 
 class MockEmbeddingStore:
     """

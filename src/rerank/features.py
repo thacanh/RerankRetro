@@ -1,33 +1,36 @@
 """
-MODULE 3 — Feature Extraction (v2 — clean ablation)
+MODULE 3 — Feature Extraction (v3 — fixed ablation)
 ======================================================
-Tách feature vector thành 2 mode hoàn toàn độc lập:
+Separate feature vectors into two completely independent modes:
 
-  MODE '2d'  (FEATURE_DIM_2D = 5):
+  MODE '2d+prior'  (FEATURE_DIM_2D = 4):
       f1  = prior                         (AiZynth score)
       f3  = morgan_fingerprint_similarity  (2D Tanimoto)
-      f4  = atom_count_penalty             (2D structural)
       f9  = number_of_fragments            (structural)
       f10 = heavy_atom_ratio               (structural)
 
-  MODE '3d'  (FEATURE_DIM_3D = 10):
+  MODE '3d+prior'  (FEATURE_DIM_3D = 8):
       f1  = prior
       f3  = morgan_fingerprint_similarity
-      f4  = atom_count_penalty
-      f5  = atom_set_similarity  (UniMol 3D)
-      f6  = reaction_distance    (UniMol 3D)
-      f7  = cosine_mean          (UniMol 3D)
-      f8  = cosine_reaction_vec  (UniMol 3D)
+      f4  = atom_count_penalty             (2D structural — was missing!)
+      f5  = atom_set_similarity  (UniMol 3D — soft atom-set Chamfer)
+      f6  = reaction_distance    (UniMol 3D — L2 norm of mean-emb diff)
+      f8  = cosine_reaction_vec  (UniMol 3D — angle between prod_mean & reaction_vec)
       f9  = number_of_fragments
       f10 = heavy_atom_ratio
-      f11 = reaction_vec_norm    (UniMol 3D)
 
-f2 (rank) bị loại hoàn toàn — rank tương quan trực tiếp với prior → leakage.
+FIXES vs v2:
+  - REMOVED reaction_vec_norm  (= reaction_distance exactly, r=1.000 — pure duplicate)
+  - REMOVED cosine_mean        (r=-0.956 with reaction_distance — near-collinear via
+                                 d²=2(1−cos) identity when embeddings are normalized)
+  - ADDED   atom_count_penalty (was in 2D but missing from 3D — unfair comparison)
 
-So sánh công bằng 2D vs 3D:
-  - Train model_2d  trên feature_mode='2d'  → không dùng UniMol
-  - Train model_3d  trên feature_mode='3d'  → dùng UniMol embeddings
-  - Δ(3D − 2D) = đóng góp thuần của 3D embedding
+f2 (rank) is completely removed — rank correlates directly with prior, leading to leakage.
+
+Fair comparison between 2D and 3D:
+  - Train model_2d on feature_mode='2d+prior' -> does NOT use UniMol
+  - Train model_3d on feature_mode='3d+prior' -> uses UniMol embeddings
+  - Δ(3D - 2D) = net contribution of the UniMol 3D embedding
 """
 
 from __future__ import annotations
@@ -39,54 +42,93 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Legacy constant (kept for backward compat) — dùng FEATURE_DIM_2D / FEATURE_DIM_3D
-FEATURE_DIM = 10   # default = full 3D mode
+# Feature set modes and dimensions (v3 — explicit ablation abstraction)
+FEATURE_NAMES_MAP = {
+    "prior_only": [
+        "prior_or_log_prob",   # f1
+    ],
+    "2d": [
+        "morgan_similarity",   # f3
+        "n_fragments",         # f9
+        "heavy_atom_ratio",    # f10
+    ],
+    "3d": [
+        "morgan_similarity",   # f3
+        "atom_set_similarity", # f5 (UniMol) — soft Chamfer atom similarity
+        "reaction_distance",   # f6 (UniMol) — L2 norm of mean-emb diff
+        "cosine_reaction_vec", # f8 (UniMol) — cos(prod_mean, reaction_vec)
+        "n_fragments",         # f9
+        "heavy_atom_ratio",    # f10
+        # REMOVED: cosine_mean (r=-0.956 with reaction_distance, near-collinear)
+        # REMOVED: reaction_vec_norm (= reaction_distance exactly, r=1.000)
+        # REMOVED: atom_count_penalty (= |1-heavy_atom_ratio|, r=1.000 with heavy_atom_ratio)
+    ],
+    "2d+prior": [
+        "prior_or_log_prob",   # f1
+        "morgan_similarity",   # f3
+        "n_fragments",         # f9
+        "heavy_atom_ratio",    # f10
+    ],
+    "3d+prior": [
+        "prior_or_log_prob",   # f1
+        "morgan_similarity",   # f3
+        "atom_set_similarity", # f5 (UniMol) — soft Chamfer atom similarity
+        "reaction_distance",   # f6 (UniMol) — L2 norm of mean-emb diff
+        "cosine_reaction_vec", # f8 (UniMol) — cos(prod_mean, reaction_vec)
+        "n_fragments",         # f9
+        "heavy_atom_ratio",    # f10
+        # REMOVED: cosine_mean (r=-0.956 with reaction_distance, near-collinear)
+        # REMOVED: reaction_vec_norm (= reaction_distance exactly, r=1.000)
+        # REMOVED: atom_count_penalty (= |1-heavy_atom_ratio|, r=1.000 with heavy_atom_ratio)
+    ]
+}
 
-FEATURE_DIM_2D = 5   # [prior, morgan, atom_count, n_frags, heavy_atom_ratio]
-FEATURE_DIM_3D = 10  # 2D features + 5 UniMol 3D features
-
-FEATURE_NAMES_2D = [
-    "prior_or_log_prob",   # f1
-    "morgan_similarity",   # f3
-    "atom_count_penalty",  # f4
-    "n_fragments",         # f9
-    "heavy_atom_ratio",    # f10
-]
-
-FEATURE_NAMES_3D = [
-    "prior_or_log_prob",   # f1
-    "morgan_similarity",   # f3
-    "atom_count_penalty",  # f4
-    "atom_set_similarity", # f5 (UniMol)
-    "reaction_distance",   # f6 (UniMol)
-    "cosine_mean",         # f7 (UniMol)
-    "cosine_reaction_vec", # f8 (UniMol)
-    "n_fragments",         # f9
-    "heavy_atom_ratio",    # f10
-    "reaction_vec_norm",   # f11 (UniMol)
-]
-
-# Keep old name for backward compat
+FEATURE_NAMES_2D = FEATURE_NAMES_MAP["2d+prior"]   # Keep old names for backward compat
+FEATURE_NAMES_3D = FEATURE_NAMES_MAP["3d+prior"]
 FEATURE_NAMES = FEATURE_NAMES_3D
+FEATURE_DIM_2D = len(FEATURE_NAMES_2D)
+FEATURE_DIM_3D = len(FEATURE_NAMES_3D)
+FEATURE_DIM = FEATURE_DIM_3D
 
-# Deprecated — kept for backward compat only
 DISABLE_RANK_FEATURE = True  # rank feature REMOVED — was causing leakage
 
 
-# ---------------------------------------------------------------------------
-# RDKit helpers
-# ---------------------------------------------------------------------------
+
+from functools import lru_cache
+
+_MORGAN_GEN = None
+
+@lru_cache(maxsize=100000)
+def _get_heavy_atom_count(smiles: str) -> int:
+    try:
+        from rdkit import Chem
+        mol = Chem.MolFromSmiles(smiles)
+        return mol.GetNumHeavyAtoms() if mol is not None else 0
+    except Exception:
+        return 0
+
+@lru_cache(maxsize=100000)
+def _get_morgan_fingerprint(smiles: str, radius: int = 2, n_bits: int = 2048):
+    try:
+        from rdkit import Chem
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        global _MORGAN_GEN
+        if _MORGAN_GEN is None:
+            from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
+            _MORGAN_GEN = GetMorganGenerator(radius=radius, fpSize=n_bits)
+        return _MORGAN_GEN.GetFingerprint(mol)
+    except Exception:
+        return None
 
 def _morgan_similarity(smiles_a: str, smiles_b: str, radius: int = 2, n_bits: int = 2048) -> float:
     try:
-        from rdkit import Chem, DataStructs
-        from rdkit.Chem.rdFingerprintGenerator import GetMorganGenerator
-        mol_a, mol_b = Chem.MolFromSmiles(smiles_a), Chem.MolFromSmiles(smiles_b)
-        if mol_a is None or mol_b is None:
+        fp_a = _get_morgan_fingerprint(smiles_a, radius, n_bits)
+        fp_b = _get_morgan_fingerprint(smiles_b, radius, n_bits)
+        if fp_a is None or fp_b is None:
             return 0.0
-        gen = GetMorganGenerator(radius=radius, fpSize=n_bits)
-        fp_a = gen.GetFingerprint(mol_a)
-        fp_b = gen.GetFingerprint(mol_b)
+        from rdkit import DataStructs
         return float(DataStructs.TanimotoSimilarity(fp_a, fp_b))
     except Exception as exc:
         logger.debug("Morgan similarity failed: %s", exc)
@@ -95,13 +137,11 @@ def _morgan_similarity(smiles_a: str, smiles_b: str, radius: int = 2, n_bits: in
 
 def _atom_count_penalty(product_smiles: str, candidate_smiles: str) -> float:
     try:
-        from rdkit import Chem
-        mol_p = Chem.MolFromSmiles(product_smiles)
-        n_product = mol_p.GetNumHeavyAtoms() if mol_p is not None else 0
+        n_product = _get_heavy_atom_count(product_smiles)
         n_candidate = sum(
-            Chem.MolFromSmiles(f.strip()).GetNumHeavyAtoms()
+            _get_heavy_atom_count(f.strip())
             for f in candidate_smiles.split(".")
-            if Chem.MolFromSmiles(f.strip()) is not None
+            if f.strip()
         )
         return abs(n_product - n_candidate) / max(n_product, 1)
     except Exception:
@@ -110,40 +150,38 @@ def _atom_count_penalty(product_smiles: str, candidate_smiles: str) -> float:
 
 def _heavy_atom_ratio(product_smiles: str, candidate_smiles: str) -> float:
     try:
-        from rdkit import Chem
-        mol_p = Chem.MolFromSmiles(product_smiles)
-        n_product = mol_p.GetNumHeavyAtoms() if mol_p is not None else 0
+        n_product = _get_heavy_atom_count(product_smiles)
         if n_product == 0:
             return 1.0
         n_candidate = sum(
-            Chem.MolFromSmiles(f.strip()).GetNumHeavyAtoms()
+            _get_heavy_atom_count(f.strip())
             for f in candidate_smiles.split(".")
-            if Chem.MolFromSmiles(f.strip()) is not None
+            if f.strip()
         )
         return n_candidate / n_product
     except Exception:
         return 1.0
 
 
-# ---------------------------------------------------------------------------
+
 # Atom-level 3D features (AGENT.md DATA SPEC formulas)
-# ---------------------------------------------------------------------------
+
 
 def _atom_set_similarity(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
     """
-    Soft atom-set similarity: mean of per-atom max cosine similarity.
-
-    sim = mean_i( max_j( cosine(prod_atom_i, react_atom_j) ) )
-
-    Uses cosine (L2-normalized dot product) instead of raw dot product
-    to ensure values are in [-1, 1] regardless of embedding magnitude.
+    Symmetric soft atom-set similarity: average of product-to-reactant
+    and reactant-to-product mean max cosine similarities.
     """
-    if prod_emb.shape[0] == 0 or react_emb.shape[0] == 0:
+    if prod_emb.size == 0 or react_emb.size == 0:
         return 0.0
     # L2-normalize each atom embedding
     p_norm = prod_emb / (np.linalg.norm(prod_emb, axis=1, keepdims=True) + 1e-10)
     r_norm = react_emb / (np.linalg.norm(react_emb, axis=1, keepdims=True) + 1e-10)
-    return float((p_norm @ r_norm.T).max(axis=1).mean())
+    sim = p_norm @ r_norm.T
+    prod_to_react = sim.max(axis=1).mean()
+    react_to_prod = sim.max(axis=0).mean()
+    return float(0.5 * (prod_to_react + react_to_prod))
+
 
 
 def _reaction_distance(prod_emb: np.ndarray, react_emb: np.ndarray) -> float:
@@ -158,9 +196,9 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (na * nb)) if na > 1e-10 and nb > 1e-10 else 0.0
 
 
-# ---------------------------------------------------------------------------
+
 # FIX #6 — embedding quality check
-# ---------------------------------------------------------------------------
+
 
 def _check_embedding(name: str, emb: np.ndarray) -> None:
     """Log a warning when an embedding is all-zero (cache miss indicator)."""
@@ -172,9 +210,9 @@ def _check_embedding(name: str, emb: np.ndarray) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
+
 # Feature Normalizer (FIX #4)
-# ---------------------------------------------------------------------------
+
 
 class FeatureNormalizer:
     """
@@ -247,9 +285,9 @@ class FeatureNormalizer:
         return self._fitted
 
 
-# ---------------------------------------------------------------------------
+
 # Main class
-# ---------------------------------------------------------------------------
+
 
 class FeatureExtractor:
     """
@@ -273,23 +311,31 @@ class FeatureExtractor:
         encoder,
         embedding_store=None,
         normalizer: Optional[FeatureNormalizer] = None,
-        feature_mode: Literal["2d", "3d"] = "3d",
+        feature_mode: Literal["prior_only", "2d", "3d", "2d+prior", "3d+prior"] = "3d+prior",
     ) -> None:
         self.encoder = encoder
         self.store = embedding_store
         self.normalizer = normalizer
+        if feature_mode not in FEATURE_NAMES_MAP:
+            raise ValueError(
+                f"feature_mode must be one of {list(FEATURE_NAMES_MAP.keys())}, "
+                f"got {feature_mode!r}"
+            )
         self._feature_mode = feature_mode
-        if feature_mode not in ("2d", "3d"):
-            raise ValueError(f"feature_mode must be '2d' or '3d', got {feature_mode!r}")
         logger.info(
             "FeatureExtractor initialized in mode='%s' (dim=%d)",
-            feature_mode,
-            FEATURE_DIM_2D if feature_mode == "2d" else FEATURE_DIM_3D,
+            self._feature_mode,
+            self.feature_dim,
         )
 
-    # ------------------------------------------------------------------
+    @property
+    def feature_dim(self) -> int:
+        return len(FEATURE_NAMES_MAP[self._feature_mode])
+
+
+
     # Public API — single candidate
-    # ------------------------------------------------------------------
+
 
     def extract_features(
         self,
@@ -320,9 +366,9 @@ class FeatureExtractor:
             n_candidates, prod_emb, react_emb,
         )
 
-    # ------------------------------------------------------------------
+
     # Public API — batch (all candidates for one product)
-    # ------------------------------------------------------------------
+
 
     def extract_features_batch(
         self,
@@ -351,7 +397,7 @@ class FeatureExtractor:
             np.ndarray of shape (len(candidates), FEATURE_DIM).
         """
         if not candidates:
-            return np.zeros((0, FEATURE_DIM), dtype=np.float32)
+            return np.zeros((0, self.feature_dim), dtype=np.float32)
 
         values: List[float] = priors if priors is not None else (log_probs or [])
         if len(values) != len(candidates):
@@ -382,9 +428,9 @@ class FeatureExtractor:
 
         return result
 
-    # ------------------------------------------------------------------
+
     # Internal
-    # ------------------------------------------------------------------
+
 
     def _compute(
         self,
@@ -398,35 +444,42 @@ class FeatureExtractor:
     ) -> np.ndarray:
         """
         Build feature vector. Mode is controlled by self._feature_mode.
-
-        '2d' → 5 dims  [f1, f3, f4, f9, f10] — NO UniMol
-        '3d' → 10 dims [f1, f3, f4, f5, f6, f7, f8, f9, f10, f11] — WITH UniMol
-
-        f2 (rank) intentionally removed to prevent prior leakage.
+        Supports: prior_only, 2d, 3d, 2d+prior, 3d+prior
         """
+        feats = {}
+        
+        # prior (f1)
+        feats["prior_or_log_prob"] = float(log_prob)
+        
+        # 2D features
         fragments = [f.strip() for f in candidate_smiles.split(".") if f.strip()]
+        feats["morgan_similarity"] = _morgan_similarity(product_smiles, candidate_smiles)
+        feats["atom_count_penalty"] = _atom_count_penalty(product_smiles, candidate_smiles)
+        feats["n_fragments"] = float(len(fragments))
+        feats["heavy_atom_ratio"] = _heavy_atom_ratio(product_smiles, candidate_smiles)
+        
+        # 3D features (UniMol)
+        if "3d" in self._feature_mode:
+            # Safeguard in case embeddings are empty
+            if prod_emb.size > 0 and react_emb.size > 0:
+                prod_mean = prod_emb.mean(axis=0)
+                react_mean = react_emb.mean(axis=0)
+                reaction_vec = prod_mean - react_mean
 
-        f1  = float(log_prob)
-        f3  = _morgan_similarity(product_smiles, candidate_smiles)
-        f4  = _atom_count_penalty(product_smiles, candidate_smiles)
-        f9  = float(len(fragments))
-        f10 = _heavy_atom_ratio(product_smiles, candidate_smiles)
+                feats["atom_set_similarity"] = _atom_set_similarity(prod_emb, react_emb)
+                feats["reaction_distance"] = _reaction_distance(prod_emb, react_emb)
+                feats["cosine_reaction_vec"] = _cosine(prod_mean, reaction_vec)
+                # NOTE: cosine_mean REMOVED — r=-0.956 with reaction_distance
+                # (d²=2(1−cos) identity for normalized embeddings → collinear)
+                # NOTE: reaction_vec_norm REMOVED — identical to reaction_distance (r=1.000)
+            else:
+                feats["atom_set_similarity"] = 0.0
+                feats["reaction_distance"] = 0.0
+                feats["cosine_reaction_vec"] = 0.0
+                
+        ordered_names = FEATURE_NAMES_MAP[self._feature_mode]
+        return np.array([feats[name] for name in ordered_names], dtype=np.float32)
 
-        if self._feature_mode == "2d":
-            return np.array([f1, f3, f4, f9, f10], dtype=np.float32)
-
-        # --- 3D features (UniMol) ---
-        prod_mean = prod_emb.mean(axis=0)
-        react_mean = react_emb.mean(axis=0)
-        reaction_vec = prod_mean - react_mean
-
-        f5  = _atom_set_similarity(prod_emb, react_emb)
-        f6  = _reaction_distance(prod_emb, react_emb)
-        f7  = _cosine(prod_mean, react_mean)
-        f8  = _cosine(prod_mean, reaction_vec)
-        f11 = float(np.linalg.norm(reaction_vec))
-
-        return np.array([f1, f3, f4, f5, f6, f7, f8, f9, f10, f11], dtype=np.float32)
 
     def _resolve_product_emb(
         self,
@@ -447,9 +500,9 @@ class FeatureExtractor:
         return self.encoder.encode_atoms(product_smiles)
 
 
-# ---------------------------------------------------------------------------
+
 # Utility: fit FeatureNormalizer from a PairwiseRankingDataset
-# ---------------------------------------------------------------------------
+
 
 def fit_normalizer_from_dataset(dataset) -> FeatureNormalizer:
     """

@@ -56,9 +56,9 @@ except Exception:
     pass
 
 
-# ---------------------------------------------------------------------------
+
 # Internal data structure
-# ---------------------------------------------------------------------------
+
 
 @dataclass
 class _Candidate:
@@ -69,9 +69,9 @@ class _Candidate:
     rank:     int = field(default=0, init=False)  # assigned after sorting
 
 
-# ---------------------------------------------------------------------------
+
 # SMILES canonicalisation helper
-# ---------------------------------------------------------------------------
+
 
 def _canonicalize(smiles: str) -> str:
     """Return canonical SMILES using RDKit, or original string on failure."""
@@ -86,9 +86,9 @@ def _canonicalize(smiles: str) -> str:
         return smiles
 
 
-# ---------------------------------------------------------------------------
+
 # JSONL streaming + grouping
-# ---------------------------------------------------------------------------
+
 
 def _load_and_group(jsonl_path: str) -> Dict[str, List[_Candidate]]:
     """
@@ -139,9 +139,9 @@ def _load_and_group(jsonl_path: str) -> Dict[str, List[_Candidate]]:
     return dict(groups)
 
 
-# ---------------------------------------------------------------------------
+
 # Core builder — extracts features and assembles pairs
-# ---------------------------------------------------------------------------
+
 
 def build_pairwise_dataset(
     jsonl_path:          str,
@@ -149,6 +149,7 @@ def build_pairwise_dataset(
     max_neg_per_pos:     Optional[int] = None,
     seed:                int = 42,
     embedding_store=None,
+    negative_mining: Literal["random", "mixed"] = "random",
 ) -> "PairwiseRankingDataset":
     """
     Build a ``PairwiseRankingDataset`` from ``rerank_dataset.jsonl``.
@@ -178,18 +179,18 @@ def build_pairwise_dataset(
     rng = random.Random(seed)
     groups = _load_and_group(jsonl_path)
 
-    # ── Cache coverage check ──────────────────────────────────────────────
+    # Cache coverage check
     # Warn early if the encoder cache is mostly empty — this causes live
     # UniMol calls per SMILES and makes the build extremely slow.
     encoder = getattr(feature_extractor, "encoder", None)
     if hasattr(encoder, "_cache") and len(encoder._cache) > 0:
         # Sample unique SMILES from the dataset
         sample_smiles: set = set()
-        for cands in groups.values():
+        for product_smi, cands in groups.items():
+            sample_smiles.add(product_smi)
             for c in cands:
                 for frag in c.reactant.split("."):
                     sample_smiles.add(frag.strip())
-                sample_smiles.add(c.reactant.split(".")[0].strip())  # at minimum product
             if len(sample_smiles) > 500:
                 break
         hits = sum(1 for s in sample_smiles if s in encoder._cache)
@@ -227,7 +228,7 @@ def build_pairwise_dataset(
 
         n_with_positives += 1
 
-        # ── Batch-encode ALL candidates in one UniMol pass ────────────────
+        # Batch-encode ALL candidates in one UniMol pass
         # Sort by rank so the feature extractor receives them in priority order
         # (positives and negatives interleaved as they appear in the ranked list).
         all_cands_sorted = sorted(candidates, key=lambda c: c.rank)
@@ -264,7 +265,7 @@ def build_pairwise_dataset(
             for i, cand in enumerate(all_cands_sorted)
         }
 
-        # ── Pairwise (pos, neg) assembly ──────────────────────────────────
+        # Pairwise (pos, neg) assembly
         for pos in positives:
             x_pos = feat_by_reactant.get(pos.reactant)
             if x_pos is None:
@@ -272,13 +273,38 @@ def build_pairwise_dataset(
 
             neg_pool = negatives
             if max_neg_per_pos is not None:
-                neg_pool = rng.sample(negatives, min(max_neg_per_pos, len(negatives)))
+                if negative_mining == "mixed" and len(negatives) > max_neg_per_pos:
+                    # Mixed hard negative sampling to prevent label/prior leakage
+                    sorted_negs = sorted(negatives, key=lambda c: c.prior, reverse=True)
+                    k1 = max_neg_per_pos // 2
+                    k2 = max_neg_per_pos - k1
+                    hard = sorted_negs[:k1]
+                    remaining = sorted_negs[k1:]
+                    rand = rng.sample(remaining, min(k2, len(remaining)))
+                    neg_pool = hard + rand
+                else:
+                    neg_pool = rng.sample(negatives, min(max_neg_per_pos, len(negatives)))
 
             for neg in neg_pool:
                 x_neg = feat_by_reactant.get(neg.reactant)
                 if x_neg is None:
                     continue
                 all_pairs.append((x_pos.copy(), x_neg.copy()))
+
+    # Report runtime cache coverage metrics if available
+    if hasattr(encoder, "get_coverage_metrics"):
+        cov = encoder.get_coverage_metrics()
+        ratio = cov["coverage_ratio"]
+        logger.info(
+            "Runtime Cache Coverage Summary: %.1f%% (%d/%d fragments hit, %d skipped)",
+            ratio * 100, cov["hit_fragments"], cov["total_fragments"], cov["skipped_fragments"]
+        )
+        if ratio < 0.95:
+            logger.warning(
+                "WARNING - LOW RUNTIME CACHE COVERAGE: %.1f%%. This means 3D features are "
+                "being zeroed out for missing fragments, potentially invalidating results.",
+                ratio * 100
+            )
 
     logger.info(
         "Dataset built: %d pairwise samples from %d/%d products with positives "
@@ -293,9 +319,9 @@ def build_pairwise_dataset(
     return PairwiseRankingDataset(all_pairs, seed=seed)
 
 
-# ---------------------------------------------------------------------------
+
 # PyTorch Dataset (interface unchanged)
-# ---------------------------------------------------------------------------
+
 
 class PairwiseRankingDataset(Dataset):
     """
@@ -366,16 +392,18 @@ class PairwiseRankingDataset(Dataset):
         )
 
 
-# ---------------------------------------------------------------------------
+
 # High-level helper: load 1 file → auto-split train / eval by product
-# ---------------------------------------------------------------------------
+
 
 def build_train_eval_datasets(
     jsonl_path:      str,
     feature_extractor,
     train_ratio:     float = 0.8,
     max_neg_per_pos: Optional[int] = None,
-    seed:            int = 42,
+    split_seed:      int = 42,
+    train_seed:      int = 42,
+    negative_mining: Literal["random", "mixed"] = "random",
 ) -> Tuple[
     "PairwiseRankingDataset",
     List[Tuple[str, List[dict]]],
@@ -384,28 +412,26 @@ def build_train_eval_datasets(
     """
     Load 1 JSONL → split at **product level** → build train dataset + eval groups.
 
-    Split tại product level (không phải pair level) để tránh leakage:
-    - Mỗi product chỉ xuất hiện trong train HOẶC eval, không bao giờ cả hai.
+    Split at product level (not pair level) to prevent leakage:
+    - Each product only appears in train OR eval, never both.
 
     Args:
-        jsonl_path:        Đường dẫn tới file JSONL duy nhất.
+        jsonl_path:        Path to the single JSONL file.
         feature_extractor: FeatureExtractor instance (mode='2d' or '3d').
-        train_ratio:       Tỉ lệ products dùng cho training (default 0.8).
-        max_neg_per_pos:   Số negatives tối đa mỗi positive khi train.
-        seed:              Random seed cho reproducibility.
+        train_ratio:       Ratio of products used for training (default 0.8).
+        max_neg_per_pos:   Maximum negatives per positive during training.
+        split_seed:        Random seed for splitting products (train/eval split).
+        train_seed:        Random seed for pair sampling & training.
+        negative_mining:   Negative mining strategy: 'random' or 'mixed'.
 
     Returns:
         train_dataset:               PairwiseRankingDataset (train only).
-        eval_products_with_cands:    List of (product_smiles, candidates) cho eval.
+        eval_products_with_cands:    List of (product_smiles, candidates) for eval.
         eval_ground_truths:          List of ground truth reactant strings.
-
-    Usage:
-        train_ds, eval_pwc, eval_gt = build_train_eval_datasets(
-            JSONL_PATH, extractor_2d, train_ratio=0.8, seed=42)
     """
-    rng = random.Random(seed)
+    rng_split = random.Random(split_seed)
 
-    # ── 1. Load and group all products ──────────────────────────────────
+    # 1. Load and group all products
     groups = _load_and_group(jsonl_path)
     all_products = sorted(groups.keys())  # sorted for reproducibility
 
@@ -420,8 +446,8 @@ def build_train_eval_datasets(
         len(all_products), len(valid_products), len(all_products) - len(valid_products),
     )
 
-    # ── 2. Split at product level ────────────────────────────────────────
-    rng.shuffle(valid_products)
+    # 2. Split at product level
+    rng_split.shuffle(valid_products)
     n_train = max(1, int(len(valid_products) * train_ratio))
     train_products = set(valid_products[:n_train])
     eval_products  = set(valid_products[n_train:])
@@ -431,12 +457,12 @@ def build_train_eval_datasets(
         len(train_products), len(eval_products), train_ratio * 100,
     )
 
-    # ── 3. Build training JSONL groups ───────────────────────────────────
+    # 3. Build training JSONL groups
     train_groups = {p: groups[p] for p in train_products}
 
-    # ── 4. Build train PairwiseRankingDataset ────────────────────────────
+    # 4. Build train PairwiseRankingDataset
     all_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
-    rng_pairs = random.Random(seed)
+    rng_pairs = random.Random(train_seed)
 
     for product_smi, candidates in tqdm(
         train_groups.items(), desc="Building train pairs", unit="product"
@@ -465,17 +491,43 @@ def build_train_eval_datasets(
                 continue
             neg_pool = negatives
             if max_neg_per_pos is not None:
-                neg_pool = rng_pairs.sample(negatives, min(max_neg_per_pos, len(negatives)))
+                if negative_mining == "mixed" and len(negatives) > max_neg_per_pos:
+                    # Mixed hard negative sampling to prevent label/prior leakage
+                    sorted_negs = sorted(negatives, key=lambda c: c.prior, reverse=True)
+                    k1 = max_neg_per_pos // 2
+                    k2 = max_neg_per_pos - k1
+                    hard = sorted_negs[:k1]
+                    remaining = sorted_negs[k1:]
+                    rand = rng_pairs.sample(remaining, min(k2, len(remaining)))
+                    neg_pool = hard + rand
+                else:
+                    neg_pool = rng_pairs.sample(negatives, min(max_neg_per_pos, len(negatives)))
             for neg in neg_pool:
                 x_neg = feat_by_idx.get(neg.reactant)
                 if x_neg is None:
                     continue
                 all_pairs.append((x_pos.copy(), x_neg.copy()))
 
-    train_dataset = PairwiseRankingDataset(all_pairs, seed=seed)
+    train_dataset = PairwiseRankingDataset(all_pairs, seed=train_seed)
     logger.info("Train dataset: %d pairwise samples.", len(train_dataset))
 
-    # ── 5. Build eval groups (format cho TripleComparison) ───────────────
+    # Report runtime cache coverage metrics if available
+    encoder = getattr(feature_extractor, "encoder", None)
+    if hasattr(encoder, "get_coverage_metrics"):
+        cov = encoder.get_coverage_metrics()
+        ratio = cov["coverage_ratio"]
+        logger.info(
+            "Runtime Cache Coverage Summary: %.1f%% (%d/%d fragments hit, %d skipped)",
+            ratio * 100, cov["hit_fragments"], cov["total_fragments"], cov["skipped_fragments"]
+        )
+        if ratio < 0.95:
+            logger.warning(
+                "WARNING - LOW RUNTIME CACHE COVERAGE: %.1f%%. This means 3D features are "
+                "being zeroed out for missing fragments, potentially invalidating results.",
+                ratio * 100
+            )
+
+    # 5. Build eval groups (format cho TripleComparison)
     eval_products_with_cands: List[Tuple[str, List[dict]]] = []
     eval_ground_truths: List[str] = []
 
@@ -497,5 +549,6 @@ def build_train_eval_datasets(
     )
 
     return train_dataset, eval_products_with_cands, eval_ground_truths
+
 
 

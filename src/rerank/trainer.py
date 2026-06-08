@@ -32,9 +32,9 @@ except ImportError:
     _TORCH_AVAILABLE = False
 
 
-# ---------------------------------------------------------------------------
+
 # Training configuration
-# ---------------------------------------------------------------------------
+
 
 @dataclass
 class TrainerConfig:
@@ -77,9 +77,9 @@ class TrainerConfig:
     encoder_strict: bool = False      # raise on cache miss (set True to debug)
 
 
-# ---------------------------------------------------------------------------
+
 # RankerTrainer
-# ---------------------------------------------------------------------------
+
 
 class RankerTrainer:
     """
@@ -124,9 +124,9 @@ class RankerTrainer:
         self.best_val_loss = float("inf")
         self._epochs_no_improve = 0
 
-    # ------------------------------------------------------------------
+
     # Public API
-    # ------------------------------------------------------------------
+
 
     def fit(self, dataset) -> None:
         """
@@ -183,7 +183,7 @@ class RankerTrainer:
                 else:
                     self._epochs_no_improve += 1
 
-                star = " ★" if improved else ""
+                star = " *" if improved else ""
                 line = (
                     f"\rEpoch {epoch:3d}/{n_epochs} | "
                     f"train={train_loss:.4f} | "
@@ -195,9 +195,12 @@ class RankerTrainer:
                 print(line, end=end, flush=True)
                 log_msg = line.strip()
             else:
+                # No val_loader: save checkpoint at every epoch (model at epoch N = last saved)
                 line = f"\rEpoch {epoch:3d}/{n_epochs} | train={train_loss:.4f}"
                 print(line, end="", flush=True)
                 log_msg = line.strip()
+                if self.cfg.checkpoint_path:
+                    self.model.save(self.cfg.checkpoint_path)
 
             logger.info(log_msg)
 
@@ -205,31 +208,34 @@ class RankerTrainer:
                 self.scheduler.step()
 
             if self._epochs_no_improve >= self.cfg.early_stopping_patience:
-                print()  # newline sau \r
+                print()  # newline after carriage return
                 logger.info(
                     "Early stopping triggered after %d epochs without improvement.",
                     self._epochs_no_improve,
                 )
                 break
 
-        print()  # newline cuối
+        print()  # trailing newline
 
         if self.cfg.checkpoint_path and os.path.exists(self.cfg.checkpoint_path):
             state = torch.load(self.cfg.checkpoint_path, map_location=self.device)
             self.model.load_state_dict(state)
             logger.info("Restored best model from %s", self.cfg.checkpoint_path)
+        elif self.cfg.checkpoint_path:
+            # Fallback: save model now so downstream code can load it
+            self.model.save(self.cfg.checkpoint_path)
+            logger.info("No checkpoint found; saved final model to %s", self.cfg.checkpoint_path)
 
-    # ------------------------------------------------------------------
+
     # FIX #6 — Embedding validation
-    # ------------------------------------------------------------------
+
 
     def _validate_embeddings(self, dataset) -> None:
         """
-        Sample up to 100 feature vectors and warn if std ≈ 0.
-        Zero-std features indicate zero embeddings from cache misses —
-        this silently kills f5, f6, f7, f8, f11.
+        Validate embeddings, print feature statistics table (mean, std, min, max),
+        and run correlation check warning on |r| > 0.92.
         """
-        n_check = min(100, len(dataset))
+        n_check = min(1000, len(dataset))
         if n_check == 0:
             return
 
@@ -239,37 +245,70 @@ class RankerTrainer:
             sample_feats.append(x_pos.numpy())
             sample_feats.append(x_neg.numpy())
 
-        X = np.stack(sample_feats, axis=0)   # (2*n_check, FEATURE_DIM)
+        X = np.stack(sample_feats, axis=0)   # (2*n_check, dim)
+        means = X.mean(axis=0)
         stds = X.std(axis=0)
+        mins = X.min(axis=0)
+        maxs = X.max(axis=0)
 
+        dim = X.shape[1]
+        from rerank.features import FEATURE_NAMES_MAP
+        feature_names = []
+        for mode, names in FEATURE_NAMES_MAP.items():
+            if len(names) == dim:
+                feature_names = names
+                break
+        if not feature_names:
+            feature_names = [f"f{i+1}" for i in range(dim)]
+
+        # Print detailed statistics table
+        logger.info("=" * 80)
+        logger.info("FEATURE DISTRIBUTION DIAGNOSTICS (sampled from %d vectors)", len(X))
+        logger.info("=" * 80)
+        logger.info(f"{'Index':<6} {'Feature Name':<25} {'Mean':>10} {'Std':>10} {'Min':>10} {'Max':>10}")
+        logger.info("-" * 80)
+        for idx in range(dim):
+            name = feature_names[idx]
+            logger.info(f"{idx:<6} {name:<25} {means[idx]:>10.4f} {stds[idx]:>10.4f} {mins[idx]:>10.4f} {maxs[idx]:>10.4f}")
+        logger.info("=" * 80)
+
+        # Check for zero-std features (cache misses)
         zero_features = np.where(stds < 1e-6)[0]
         if len(zero_features) > 0:
-            feature_names = [
-                "log_prob", "rank", "morgan_sim", "atom_count_penalty",
-                "atom_set_sim", "reaction_dist", "cosine_mean",
-                "cosine_reaction_vec", "n_fragments", "heavy_atom_ratio",
-                "reaction_vec_norm",
-            ]
-            dead = [feature_names[i] if i < len(feature_names) else f"f{i+1}"
-                    for i in zero_features]
+            dead = [feature_names[i] for i in zero_features]
             logger.warning(
-                "⚠️  ZERO-STD FEATURES DETECTED: %s\n"
+                "   ZERO-STD FEATURES DETECTED: %s\n"
                 "   These features are all-zero — likely caused by cache misses.\n"
-                "   Run build_embedding.py first and ensure cache coverage ≥ 80%%.",
+                "   Ensure cache coverage is high.",
                 dead,
             )
         else:
-            logger.info(
-                "✅ Embedding validation passed: all %d features have non-zero std.",
-                X.shape[1],
-            )
+            logger.info("Embedding validation passed: all %d features have non-zero std.", dim)
 
-        # Report per-feature stats
-        logger.info("Feature stds: %s", dict(enumerate(stds.round(4).tolist())))
+        # Check for highly correlated features (|r| > 0.92)
+        if dim > 1:
+            corr = np.corrcoef(X.T)
+            # Log correlation matrix for debug/manual review
+            logger.debug("Feature Correlation Matrix:\n%s", np.round(corr, 3))
+            
+            redundant_pairs = []
+            for i in range(dim):
+                for j in range(i + 1, dim):
+                    r_val = corr[i, j]
+                    if abs(r_val) > 0.92:
+                        redundant_pairs.append((feature_names[i], feature_names[j], r_val))
+            if redundant_pairs:
+                logger.warning("HIGHLY CORRELATED (REDUNDANT) FEATURES DETECTED (threshold |r| > 0.92):")
+                for f1_name, f2_name, r_val in redundant_pairs:
+                    logger.warning("   * %s vs %s: r = %.4f", f1_name, f2_name, r_val)
+            else:
+                logger.info("Correlation check passed: no feature pairs have |r| > 0.92.")
+        logger.info("=" * 80)
 
-    # ------------------------------------------------------------------
+
+
     # Epoch-level methods
-    # ------------------------------------------------------------------
+
 
     def _train_epoch(self, dataloader: "DataLoader", epoch: int) -> float:
         self.model.train()
@@ -320,9 +359,9 @@ class RankerTrainer:
 
         return total_loss / max(n_batches, 1)
 
-    # ------------------------------------------------------------------
+
     # Helpers
-    # ------------------------------------------------------------------
+
 
     def _make_dataloaders(
         self, dataset
